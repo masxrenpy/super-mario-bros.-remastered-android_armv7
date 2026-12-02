@@ -2,23 +2,40 @@ name: "Android 32 bits (armeabi-v7a)"
 
 # Compila Super Mario Bros. Remastered para Android de 32 bits.
 # Se ejecuta a mano: pestana Actions > "Android 32 bits" > Run workflow.
+#
+# tipo = prueba  -> APK para probar (con medidor de FPS y reporte de fallos). Borrador privado.
+# tipo = release -> APK final para publicar (sin medidor de FPS). Crea un BORRADOR de release
+#                   con notas, creditos y checksum; tu decides cuando publicarlo.
+#
+# Firma fija (recomendada): guarda estos "Secrets" en el fork
+#   KEYSTORE_BASE64    el archivo .keystore convertido a base64
+#   KEYSTORE_PASSWORD  la contrasena del keystore
+#   KEYSTORE_ALIAS     (opcional) alias de la clave, por defecto "smb1r"
+# Sin ellos, las pruebas usan una firma temporal y el release se niega a compilar.
 
 on:
   workflow_dispatch:
     inputs:
+      tipo:
+        description: "prueba = para probar en el celular | release = version final para publicar"
+        type: choice
+        default: prueba
+        options:
+          - prueba
+          - release
       renderer:
-        description: "Motor grafico. gl_compatibility = recomendado para celulares viejos. mobile = el original del proyecto"
+        description: "Motor grafico. gl_compatibility = el que ya probaste | mobile = el original del proyecto"
         type: choice
         default: gl_compatibility
         options:
           - gl_compatibility
           - mobile
-      crash_reporter:
-        description: "Incluir el reporte de fallos dentro de la app"
+      fps_meter:
+        description: "Medidor de FPS dentro del juego (solo en pruebas; en release se desactiva solo)"
         type: boolean
         default: true
-      publish_release:
-        description: "Publicar el APK en Releases (mas facil de descargar desde el celular)"
+      crash_reporter:
+        description: "Reporte de fallos dentro de la app"
         type: boolean
         default: true
 
@@ -71,10 +88,16 @@ jobs:
 
       - name: Preparar el proyecto para 32 bits
         env:
+          TIPO: ${{ inputs.tipo }}
           RENDERER: ${{ inputs.renderer }}
           CRASH_REPORTER: ${{ inputs.crash_reporter }}
+          FPS_METER: ${{ inputs.fps_meter }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -e
+
+          # El medidor de FPS nunca va en el release publico
+          if [ "$TIPO" = "release" ]; then FPS_METER=false; fi
 
           # 1) Solo armeabi-v7a (32 bits) en lugar de arm64
           sed -i 's|^architectures/armeabi-v7a=false|architectures/armeabi-v7a=true|; s|^architectures/arm64-v8a=true|architectures/arm64-v8a=false|' export_presets.cfg
@@ -102,16 +125,33 @@ jobs:
           sed -i 's|^file_logging/max_log_files=0|file_logging/enable_file_logging=true\nfile_logging/max_log_files=5|' project.godot
           grep -q '^file_logging/enable_file_logging=true' project.godot
 
-          # 6) Reporte de fallos dentro de la app
+          # 6) Version: el codigo sube con cada compilacion (asi se puede actualizar encima)
+          ORIG_NAME=$(sed -n 's|^version/name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
+          ORIG_CODE=$(sed -n 's|^version/code=\([0-9]*\)$|\1|p' export_presets.cfg | head -1)
+          test -n "$ORIG_NAME" && test -n "$ORIG_CODE"
+          VERSION_NAME="${ORIG_NAME}-armv7"
+          VERSION_CODE=$((ORIG_CODE * 1000 + RUN_NUMBER))
+          sed -i "s|^version/name=.*|version/name=\"${VERSION_NAME}\"|; s|^version/code=.*|version/code=${VERSION_CODE}|" export_presets.cfg
+          grep -q "^version/code=${VERSION_CODE}\$" export_presets.cfg
+          {
+            echo "ORIG_NAME=$ORIG_NAME"
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "VERSION_CODE=$VERSION_CODE"
+            echo "APK_NAME=smb1r-android-armeabi-v7a-v${ORIG_NAME}.apk"
+            echo "METER_ON=$FPS_METER"
+          } >> "$GITHUB_ENV"
+
+          # 7) Reporte de fallos dentro de la app
+          #    (los autoloads van despues de ModLoader: el mod loader exige ir primero)
           if [ "$CRASH_REPORTER" = "true" ]; then
             mkdir -p addons/crash_reporter32
             cat > addons/crash_reporter32/CrashReporter32.gd <<'GDEOF'
           extends Node
-          ## Reporte de fallos para la version de 32 bits (autoload).
-          ## - Si la sesion anterior se cerro de forma inesperada, muestra un reporte
-          ##   con informacion del equipo y el final del registro, con boton "Copiar".
-          ## - Mantener 3 dedos en la pantalla unos 2 segundos abre el registro actual
-          ##   (sirve para fallos que no cierran la app).
+          ## Crash reporter for the 32-bit Android build (autoload).
+          ## - If the previous session ended unexpectedly, shows a report with device
+          ##   info and the end of the log, with a "Copy" button.
+          ## - Holding exactly 3 fingers on the screen for ~2 seconds opens the current
+          ##   log (useful for problems that do not close the app).
 
           const REPORT_DIR := "user://crash_reports"
           const RUNNING_FLAG := "user://running.flag"
@@ -136,9 +176,9 @@ jobs:
               DirAccess.make_dir_recursive_absolute(REPORT_DIR)
               _build_ui()
               if FileAccess.file_exists(RUNNING_FLAG):
-                  var report := _build_report("Cierre inesperado de la sesion anterior", _previous_log_tail())
+                  var report := _build_report("Unexpected close of the previous session", _previous_log_tail())
                   _save_report(report)
-                  call_deferred("_open_viewer", "La app se cerro de forma inesperada la ultima vez", report)
+                  call_deferred("_open_viewer", _tr_ui("La app se cerro de forma inesperada la ultima vez", "The app closed unexpectedly last time"), report)
               _set_flag()
 
 
@@ -149,6 +189,10 @@ jobs:
                       _clear_flag()
                   NOTIFICATION_APPLICATION_RESUMED:
                       _set_flag()
+
+
+          func _tr_ui(es: String, en: String) -> String:
+              return es if OS.get_locale_language() == "es" else en
 
 
           func _exit_tree() -> void:
@@ -170,13 +214,13 @@ jobs:
           func _previous_log_tail() -> String:
               var dir := DirAccess.open(LOG_DIR)
               if dir == null:
-                  return "(no hay registros anteriores)"
+                  return "(no previous logs)"
               var names: Array[String] = []
               for file_name in dir.get_files():
                   if file_name.begins_with("godot") and file_name.ends_with(".log") and file_name != "godot.log":
                       names.append(file_name)
               if names.is_empty():
-                  return "(no hay registros anteriores)"
+                  return "(no previous logs)"
               names.sort()
               return _tail_of_file(LOG_DIR.path_join(names[names.size() - 1]))
 
@@ -184,7 +228,7 @@ jobs:
           func _tail_of_file(path: String) -> String:
               var f := FileAccess.open(path, FileAccess.READ)
               if f == null:
-                  return "(no se pudo abrir el registro)"
+                  return "(could not open the log)"
               var length := f.get_length()
               var start := maxi(0, length - MAX_LOG_CHARS)
               f.seek(start)
@@ -198,22 +242,22 @@ jobs:
           func _build_report(reason: String, log_text: String) -> String:
               var mem := OS.get_memory_info()
               var lines := PackedStringArray()
-              lines.append("=== REPORTE SMB1R (32 bits) ===")
-              lines.append("Motivo: " + reason)
-              lines.append("Fecha: " + Time.get_datetime_string_from_system(false, true))
-              lines.append("Version del juego: " + FileAccess.get_file_as_string("res://version.txt").strip_edges())
-              lines.append("Motor: " + str(Engine.get_version_info().get("string", "?")))
-              lines.append("Sistema: %s %s" % [OS.get_name(), OS.get_version()])
-              lines.append("Modelo: " + OS.get_model_name())
-              lines.append("Arquitectura: " + Engine.get_architecture_name())
-              lines.append("CPU: %s (%d nucleos)" % [OS.get_processor_name(), OS.get_processor_count()])
-              lines.append("RAM total (MB): " + str(int(mem.get("physical", -1)) / 1048576))
-              lines.append("Render: %s / %s" % [RenderingServer.get_current_rendering_method(), RenderingServer.get_current_rendering_driver_name()])
+              lines.append("=== SMB1R CRASH REPORT (32-bit) ===")
+              lines.append("Reason: " + reason)
+              lines.append("Date: " + Time.get_datetime_string_from_system(false, true))
+              lines.append("Game version: " + FileAccess.get_file_as_string("res://version.txt").strip_edges())
+              lines.append("Engine: " + str(Engine.get_version_info().get("string", "?")))
+              lines.append("System: %s %s" % [OS.get_name(), OS.get_version()])
+              lines.append("Model: " + OS.get_model_name())
+              lines.append("Architecture: " + Engine.get_architecture_name())
+              lines.append("CPU: %s (%d cores)" % [OS.get_processor_name(), OS.get_processor_count()])
+              lines.append("Total RAM (MB): " + str(int(mem.get("physical", -1)) / 1048576))
+              lines.append("Renderer: %s / %s" % [RenderingServer.get_current_rendering_method(), RenderingServer.get_current_rendering_driver_name()])
               lines.append("GPU: %s %s" % [RenderingServer.get_video_adapter_vendor(), RenderingServer.get_video_adapter_name()])
-              lines.append("Pantalla: " + str(DisplayServer.screen_get_size()))
-              lines.append("Idioma: " + OS.get_locale())
+              lines.append("Screen: " + str(DisplayServer.screen_get_size()))
+              lines.append("Locale: " + OS.get_locale())
               lines.append("")
-              lines.append("--- Final del registro ---")
+              lines.append("--- End of log ---")
               lines.append(log_text)
               return "\n".join(lines)
 
@@ -282,7 +326,7 @@ jobs:
               box.add_child(buttons)
 
               _copy_button = Button.new()
-              _copy_button.text = "Copiar reporte"
+              _copy_button.text = _tr_ui("Copiar reporte", "Copy report")
               _copy_button.custom_minimum_size = Vector2(0, 30)
               _copy_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
               _copy_button.add_theme_font_size_override("font_size", 10)
@@ -290,7 +334,7 @@ jobs:
               buttons.add_child(_copy_button)
 
               var close_button := Button.new()
-              close_button.text = "Cerrar"
+              close_button.text = _tr_ui("Cerrar", "Close")
               close_button.custom_minimum_size = Vector2(0, 30)
               close_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
               close_button.add_theme_font_size_override("font_size", 10)
@@ -302,7 +346,7 @@ jobs:
               _current_text = text
               _title.text = title
               _text_edit.text = text
-              _copy_button.text = "Copiar reporte"
+              _copy_button.text = _tr_ui("Copiar reporte", "Copy report")
               _touches.clear()
               _hold_time = 0.0
               if not _viewer_open:
@@ -320,7 +364,7 @@ jobs:
 
           func _on_copy_pressed() -> void:
               DisplayServer.clipboard_set(_current_text)
-              _copy_button.text = "Copiado. Pegalo en el chat"
+              _copy_button.text = _tr_ui("Copiado. Pegalo en el chat", "Copied. Paste it in your report")
 
 
           # ---------- 3 dedos para abrir el registro actual ----------
@@ -336,24 +380,452 @@ jobs:
 
 
           func _process(delta: float) -> void:
-              if _viewer_open or _touches.size() < 3:
+              if _viewer_open or _touches.size() != 3:
                   _hold_time = 0.0
                   return
               _hold_time += delta
               if _hold_time >= HOLD_SECONDS:
-                  _open_viewer("Registro actual (pedido con 3 dedos)", _build_report("Pedido por el usuario", _tail_of_file(LOG_DIR.path_join("godot.log"))))
+                  _open_viewer(_tr_ui("Registro actual (3 dedos)", "Current log (3 fingers)"), _build_report("Requested by the user", _tail_of_file(LOG_DIR.path_join("godot.log"))))
           GDEOF
-            # (va despues de ModLoader: el mod loader exige ir primero)
             sed -i '/^ModLoader=/a CrashReporter32="*res://addons/crash_reporter32/CrashReporter32.gd"' project.godot
             grep -q '^CrashReporter32=' project.godot
           fi
 
-          echo "--- Cambios aplicados ---"
-          grep -n -E '^architectures/|^shader_baker' export_presets.cfg
-          grep -n -E 'rendering_method|file_logging|CrashReporter32' project.godot
+          # 8) Medidor de FPS (solo pruebas)
+          if [ "$FPS_METER" = "true" ]; then
+            mkdir -p addons/perf_meter32
+            cat > addons/perf_meter32/PerfMeter32.gd <<'GDEOF'
+          extends Node
+          ## FPS / performance meter for the 32-bit Android build (autoload, test builds only).
+          ## - A small panel (top-left) shows live FPS, 5 s average, 1% low and frame time.
+          ## - Hold 4 fingers on the screen for 1 second to START recording; hold again to STOP.
+          ##   While recording, every frame is measured, grouped by level (scene).
+          ## - When recording stops, a report opens with a "Copy" button and is saved to
+          ##   user://perf_reports.
 
-      - name: Configurar Godot y una firma temporal
+          const REPORT_DIR := "user://perf_reports"
+          const MAX_REPORTS := 8
+          const HOLD_SECONDS := 1.0
+          const WINDOW_SECONDS := 5.0
+          const HITCH_MS := 33.4 # slower than 30 FPS
+          const MAX_FRAME_MS := 1000.0 # longer gaps (app in background, loading) are ignored
+
+          var _label: Label
+          var _layer: CanvasLayer
+          var _viewer_layer: CanvasLayer
+          var _viewer_title: Label
+          var _viewer_text: TextEdit
+          var _copy_button: Button
+          var _viewer_open := false
+          var _prev_paused := false
+          var _report_text := ""
+
+          var _last_us := 0
+          var _win_t := PackedFloat64Array()
+          var _win_dt := PackedFloat32Array()
+          var _label_timer := 0.0
+
+          var _touches := {}
+          var _hold := 0.0
+          var _armed := true
+
+          var _recording := false
+          var _rec_start_us := 0
+          var _rec_dt := PackedFloat32Array()
+          var _rec_scenes := {}      # scene name -> PackedFloat32Array of frame times (ms)
+          var _rec_skipped := 0
+          var _mon_n := 0
+          var _mon_process := 0.0
+          var _mon_physics := 0.0
+          var _mon_draw := 0.0
+          var _mon_objects := 0.0
+          var _mon_vmem := 0.0
+          var _mon_static := 0.0
+          var _mon_timer := 0.0
+
+
+          func _ready() -> void:
+              process_mode = Node.PROCESS_MODE_ALWAYS
+              DirAccess.make_dir_recursive_absolute(REPORT_DIR)
+              _build_ui()
+              _last_us = Time.get_ticks_usec()
+
+
+          func _tr_ui(es: String, en: String) -> String:
+              return es if OS.get_locale_language() == "es" else en
+
+
+          func _notification(what: int) -> void:
+              if what == NOTIFICATION_APPLICATION_PAUSED:
+                  _touches.clear()
+                  _hold = 0.0
+                  if _recording:
+                      _stop_recording(false)
+              elif what == NOTIFICATION_APPLICATION_RESUMED:
+                  _last_us = Time.get_ticks_usec()
+                  _win_t.clear()
+                  _win_dt.clear()
+
+
+          # ---------- Per-frame measurement ----------
+
+          func _process(delta: float) -> void:
+              var now := Time.get_ticks_usec()
+              var dt_ms := float(now - _last_us) / 1000.0
+              _last_us = now
+
+              _update_gesture(delta)
+
+              if dt_ms <= 0.0 or dt_ms > MAX_FRAME_MS:
+                  if _recording:
+                      _rec_skipped += 1
+                  return
+
+              _win_t.append(float(now))
+              _win_dt.append(dt_ms)
+              var cutoff := float(now) - WINDOW_SECONDS * 1000000.0
+              while _win_t.size() > 1 and _win_t[0] < cutoff:
+                  _win_t.remove_at(0)
+                  _win_dt.remove_at(0)
+
+              if _recording:
+                  _rec_dt.append(dt_ms)
+                  var scene_name := _current_scene_name()
+                  if not _rec_scenes.has(scene_name):
+                      _rec_scenes[scene_name] = PackedFloat32Array()
+                  var arr: PackedFloat32Array = _rec_scenes[scene_name]
+                  arr.append(dt_ms)
+                  _rec_scenes[scene_name] = arr
+                  _mon_timer += dt_ms / 1000.0
+                  if _mon_timer >= 0.25:
+                      _mon_timer = 0.0
+                      _sample_monitors()
+
+              _label_timer += delta
+              if _label_timer >= 0.25:
+                  _label_timer = 0.0
+                  _refresh_label()
+
+
+          func _sample_monitors() -> void:
+              _mon_n += 1
+              _mon_process += Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0
+              _mon_physics += Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0
+              _mon_draw += Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)
+              _mon_objects += Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)
+              _mon_vmem += Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED)
+              _mon_static += Performance.get_monitor(Performance.MEMORY_STATIC)
+
+
+          func _current_scene_name() -> String:
+              var scene := get_tree().current_scene
+              if scene == null:
+                  return "(no scene)"
+              var path := scene.scene_file_path
+              if path == "":
+                  return scene.name
+              return path.get_file().get_basename()
+
+
+          func _stats(dts: PackedFloat32Array) -> Dictionary:
+              var n := dts.size()
+              if n == 0:
+                  return {"n": 0, "avg_fps": 0.0, "low1_fps": 0.0, "min_fps": 0.0, "worst_ms": 0.0, "hitch_pct": 0.0, "total_ms": 0.0}
+              var sorted := dts.duplicate()
+              sorted.sort()
+              var total := 0.0
+              var hitches := 0
+              for v in dts:
+                  total += v
+                  if v > HITCH_MS:
+                      hitches += 1
+              var worst_count := maxi(1, int(ceil(n * 0.01)))
+              var worst_sum := 0.0
+              for i in worst_count:
+                  worst_sum += sorted[n - 1 - i]
+              var worst_ms: float = sorted[n - 1]
+              return {
+                  "n": n,
+                  "avg_fps": 1000.0 * n / total,
+                  "low1_fps": 1000.0 / (worst_sum / worst_count),
+                  "min_fps": 1000.0 / worst_ms,
+                  "worst_ms": worst_ms,
+                  "hitch_pct": 100.0 * hitches / n,
+                  "total_ms": total,
+              }
+
+
+          func _refresh_label() -> void:
+              var s := _stats(_win_dt)
+              var text := "FPS %d  avg %.0f  1%%low %.0f  %.1f ms" % [
+                  int(Engine.get_frames_per_second()), s.avg_fps, s.low1_fps,
+                  (s.total_ms / maxf(1.0, s.n)),
+              ]
+              text += "\ndraw %d  obj %d" % [
+                  int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
+                  int(Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)),
+              ]
+              if _recording:
+                  var secs := int((Time.get_ticks_usec() - _rec_start_us) / 1000000)
+                  text += "\nREC %02d:%02d  (4 fingers = stop)" % [secs / 60, secs % 60]
+                  _label.add_theme_color_override("font_color", Color(1.0, 0.45, 0.45))
+              else:
+                  text += "\n" + _tr_ui("4 dedos 1 s = grabar", "4 fingers 1 s = record")
+                  _label.add_theme_color_override("font_color", Color(0.7, 1.0, 0.7))
+              _label.text = text
+
+
+          # ---------- Recording ----------
+
+          func _toggle_recording() -> void:
+              if _recording:
+                  _stop_recording(true)
+              else:
+                  _start_recording()
+
+
+          func _start_recording() -> void:
+              _recording = true
+              _rec_start_us = Time.get_ticks_usec()
+              _rec_dt = PackedFloat32Array()
+              _rec_scenes = {}
+              _rec_skipped = 0
+              _mon_n = 0
+              _mon_process = 0.0
+              _mon_physics = 0.0
+              _mon_draw = 0.0
+              _mon_objects = 0.0
+              _mon_vmem = 0.0
+              _mon_static = 0.0
+              _mon_timer = 0.0
+              Input.vibrate_handheld(80)
+
+
+          func _stop_recording(show_viewer: bool) -> void:
+              _recording = false
+              var duration := float(Time.get_ticks_usec() - _rec_start_us) / 1000000.0
+              var report := _build_report(duration)
+              _save_report(report)
+              if show_viewer:
+                  Input.vibrate_handheld(200)
+                  _open_viewer(_tr_ui("Medicion terminada", "Measurement finished"), report)
+              else:
+                  _report_text = report
+
+
+          func _build_report(duration: float) -> String:
+              var all := _stats(_rec_dt)
+              var n := maxi(1, _mon_n)
+              var lines := PackedStringArray()
+              lines.append("=== SMB1R PERFORMANCE REPORT (32-bit) ===")
+              lines.append("Duration: %.0f s | frames: %d | ignored gaps: %d" % [duration, all.n, _rec_skipped])
+              lines.append("FPS avg: %.1f | 1%% low: %.1f | min: %.1f" % [all.avg_fps, all.low1_fps, all.min_fps])
+              lines.append("Slow frames (>33 ms): %.1f%% | worst frame: %.0f ms" % [all.hitch_pct, all.worst_ms])
+              lines.append("Script time: %.2f ms | physics time: %.2f ms (per frame)" % [_mon_process / n, _mon_physics / n])
+              lines.append("Draw calls avg: %.0f | objects avg: %.0f" % [_mon_draw / n, _mon_objects / n])
+              lines.append("Video memory: %.0f MB | static memory: %.0f MB" % [_mon_vmem / 1048576.0, _mon_static / 1048576.0])
+              lines.append("")
+              lines.append("--- By level ---")
+              var names: Array = _rec_scenes.keys()
+              names.sort()
+              for scene_name in names:
+                  var st := _stats(_rec_scenes[scene_name])
+                  if st.n < 30:
+                      continue
+                  lines.append("%s: %.0f s | avg %.1f | 1%%low %.1f | slow %.1f%%" % [
+                      scene_name, st.total_ms / 1000.0, st.avg_fps, st.low1_fps, st.hitch_pct])
+              lines.append("")
+              lines.append("--- Settings ---")
+              lines.append(_game_settings_line())
+              lines.append("Engine max_fps: %d | physics ticks: %d | vsync mode: %d" % [
+                  Engine.max_fps, Engine.physics_ticks_per_second, DisplayServer.window_get_vsync_mode()])
+              lines.append("Renderer: %s / %s" % [RenderingServer.get_current_rendering_method(), RenderingServer.get_current_rendering_driver_name()])
+              lines.append("GPU: %s %s" % [RenderingServer.get_video_adapter_vendor(), RenderingServer.get_video_adapter_name()])
+              lines.append("Device: %s | %s %s | %s" % [OS.get_model_name(), OS.get_name(), OS.get_version(), Engine.get_architecture_name()])
+              lines.append("Screen: %s | Engine: %s" % [str(DisplayServer.screen_get_size()), str(Engine.get_version_info().get("string", "?"))])
+              lines.append("Game version: " + FileAccess.get_file_as_string("res://version.txt").strip_edges())
+              lines.append("Date: " + Time.get_datetime_string_from_system(false, true))
+              return "\n".join(lines)
+
+
+          func _game_settings_line() -> String:
+              var settings := get_node_or_null("/root/Settings")
+              if settings == null:
+                  return "(game settings not available)"
+              var file = settings.get("file")
+              if typeof(file) != TYPE_DICTIONARY or not file.has("video"):
+                  return "(game settings not available)"
+              var video: Dictionary = file["video"]
+              var parts := PackedStringArray()
+              for key in ["drop_shadows", "vsync", "scaling", "visuals", "frame_limit", "hud_size", "size", "mode"]:
+                  if video.has(key):
+                      parts.append("%s=%s" % [key, str(video[key])])
+              var visuals: Dictionary = file.get("visuals", {})
+              for key in ["parallax_style", "extra_bgs", "bg_particles", "text_shadows", "modern_hud", "resource_packs"]:
+                  if visuals.has(key):
+                      parts.append("%s=%s" % [key, str(visuals[key])])
+              return "Game settings: " + ", ".join(parts)
+
+
+          func _save_report(report: String) -> void:
+              var path := REPORT_DIR.path_join("perf_%d.txt" % int(Time.get_unix_time_from_system()))
+              var f := FileAccess.open(path, FileAccess.WRITE)
+              if f != null:
+                  f.store_string(report)
+                  f.close()
+              var dir := DirAccess.open(REPORT_DIR)
+              if dir == null:
+                  return
+              var files: Array[String] = []
+              for file_name in dir.get_files():
+                  if file_name.begins_with("perf_"):
+                      files.append(file_name)
+              files.sort()
+              while files.size() > MAX_REPORTS:
+                  dir.remove(files.pop_front())
+
+
+          # ---------- Gesture: 4 fingers for 1 second ----------
+
+          func _input(event: InputEvent) -> void:
+              var touch := event as InputEventScreenTouch
+              if touch == null:
+                  return
+              if touch.pressed:
+                  _touches[touch.index] = true
+              else:
+                  _touches.erase(touch.index)
+
+
+          func _update_gesture(delta: float) -> void:
+              if _viewer_open:
+                  _hold = 0.0
+                  return
+              var count := _touches.size()
+              if count < 4:
+                  _armed = true
+              if count != 4:
+                  _hold = 0.0
+                  return
+              _hold += delta
+              if _hold >= HOLD_SECONDS and _armed:
+                  _armed = false
+                  _toggle_recording()
+
+
+          # ---------- UI ----------
+
+          func _build_ui() -> void:
+              _layer = CanvasLayer.new()
+              _layer.layer = 190
+              _layer.process_mode = Node.PROCESS_MODE_ALWAYS
+              add_child(_layer)
+
+              _label = Label.new()
+              _label.position = Vector2(3, 2)
+              _label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+              _label.add_theme_font_size_override("font_size", 7)
+              _label.add_theme_color_override("font_outline_color", Color.BLACK)
+              _label.add_theme_constant_override("outline_size", 3)
+              _layer.add_child(_label)
+
+              _viewer_layer = CanvasLayer.new()
+              _viewer_layer.layer = 201
+              _viewer_layer.visible = false
+              _viewer_layer.process_mode = Node.PROCESS_MODE_ALWAYS
+              add_child(_viewer_layer)
+
+              var root := Control.new()
+              root.set_anchors_preset(Control.PRESET_FULL_RECT)
+              root.mouse_filter = Control.MOUSE_FILTER_STOP
+              _viewer_layer.add_child(root)
+
+              var bg := ColorRect.new()
+              bg.color = Color(0, 0, 0, 0.95)
+              bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+              root.add_child(bg)
+
+              var margin := MarginContainer.new()
+              margin.set_anchors_preset(Control.PRESET_FULL_RECT)
+              for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
+                  margin.add_theme_constant_override(side, 8)
+              root.add_child(margin)
+
+              var box := VBoxContainer.new()
+              box.add_theme_constant_override("separation", 6)
+              margin.add_child(box)
+
+              _viewer_title = Label.new()
+              _viewer_title.add_theme_font_size_override("font_size", 10)
+              box.add_child(_viewer_title)
+
+              _viewer_text = TextEdit.new()
+              _viewer_text.editable = false
+              _viewer_text.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+              _viewer_text.size_flags_vertical = Control.SIZE_EXPAND_FILL
+              _viewer_text.add_theme_font_size_override("font_size", 7)
+              box.add_child(_viewer_text)
+
+              var buttons := HBoxContainer.new()
+              buttons.add_theme_constant_override("separation", 8)
+              box.add_child(buttons)
+
+              _copy_button = Button.new()
+              _copy_button.custom_minimum_size = Vector2(0, 30)
+              _copy_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+              _copy_button.add_theme_font_size_override("font_size", 10)
+              _copy_button.pressed.connect(_on_copy_pressed)
+              buttons.add_child(_copy_button)
+
+              var close_button := Button.new()
+              close_button.text = _tr_ui("Cerrar", "Close")
+              close_button.custom_minimum_size = Vector2(0, 30)
+              close_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+              close_button.add_theme_font_size_override("font_size", 10)
+              close_button.pressed.connect(_close_viewer)
+              buttons.add_child(close_button)
+
+
+          func _open_viewer(title: String, text: String) -> void:
+              _report_text = text
+              _viewer_title.text = title
+              _viewer_text.text = text
+              _copy_button.text = _tr_ui("Copiar reporte", "Copy report")
+              _touches.clear()
+              _hold = 0.0
+              if not _viewer_open:
+                  _prev_paused = get_tree().paused
+              _viewer_open = true
+              get_tree().paused = true
+              _viewer_layer.visible = true
+
+
+          func _close_viewer() -> void:
+              _viewer_layer.visible = false
+              _viewer_open = false
+              get_tree().paused = _prev_paused
+
+
+          func _on_copy_pressed() -> void:
+              DisplayServer.clipboard_set(_report_text)
+              _copy_button.text = _tr_ui("Copiado", "Copied")
+          GDEOF
+            sed -i '/^ModLoader=/a PerfMeter32="*res://addons/perf_meter32/PerfMeter32.gd"' project.godot
+            grep -q '^PerfMeter32=' project.godot
+          fi
+
+          echo "--- Cambios aplicados ---"
+          grep -n -E '^architectures/|^shader_baker|^version/' export_presets.cfg
+          grep -n -E 'rendering_method|file_logging|CrashReporter32|PerfMeter32' project.godot
+
+      - name: Preparar la firma
+        env:
+          TIPO: ${{ inputs.tipo }}
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
         run: |
+          set -e
           mkdir -p ~/.config/godot
           cat > ~/.config/godot/editor_settings-4.5.tres <<EOF
           [gd_resource type="EditorSettings" format=3]
@@ -362,14 +834,33 @@ jobs:
           export/android/java_sdk_path = "${JAVA_HOME}"
           export/android/android_sdk_path = "${ANDROID_HOME}"
           EOF
-          # Firma temporal solo para que la exportacion funcione.
-          # La firma definitiva se hace despues (Termux).
-          keytool -genkeypair -keystore "$RUNNER_TEMP/temporal.keystore" -alias temporal \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass android -keypass android -dname "CN=temporal, O=temporal, C=US"
-          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$RUNNER_TEMP/temporal.keystore" >> "$GITHUB_ENV"
-          echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=temporal" >> "$GITHUB_ENV"
-          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=android" >> "$GITHUB_ENV"
+
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            ALIAS="${KS_ALIAS:-smb1r}"
+            printf '%s' "$KS_B64" | tr -d ' \r\n\t' | base64 -d > "$RUNNER_TEMP/fija.keystore"
+            if ! keytool -list -keystore "$RUNNER_TEMP/fija.keystore" -storepass "$KS_PASS" -alias "$ALIAS" > /dev/null 2>&1; then
+              echo "ERROR: no se pudo abrir el keystore. Revisa los Secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD y KEYSTORE_ALIAS (alias usado: $ALIAS)."
+              exit 1
+            fi
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$RUNNER_TEMP/fija.keystore" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$ALIAS" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "FIRMA=fija" >> "$GITHUB_ENV"
+            echo "Firma fija lista (alias: $ALIAS)"
+          else
+            if [ "$TIPO" = "release" ]; then
+              echo "ERROR: un release publico necesita la firma fija. Crea los Secrets KEYSTORE_BASE64 y KEYSTORE_PASSWORD en el fork (Settings > Secrets and variables > Actions)."
+              exit 1
+            fi
+            keytool -genkeypair -keystore "$RUNNER_TEMP/temporal.keystore" -alias temporal \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android -dname "CN=temporal, O=temporal, C=US"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$RUNNER_TEMP/temporal.keystore" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=temporal" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "FIRMA=temporal" >> "$GITHUB_ENV"
+            echo "AVISO: firma temporal (no hay Secrets). Cada compilacion tendra un certificado distinto."
+          fi
 
       - name: Importar los recursos del proyecto
         run: |
@@ -384,18 +875,36 @@ jobs:
           godot --headless --path . --export-release "Android" "$GITHUB_WORKSPACE/out/$APK_NAME" 2>&1 | tee logs/export.log
           test -s "out/$APK_NAME"
 
-      - name: Comprobar que el APK es de 32 bits
+      - name: Comprobar el APK (32 bits y firma)
         run: |
+          set -e
           unzip -l "out/$APK_NAME" | grep -E "lib/[^/]+/libgodot_android.so"
           if unzip -l "out/$APK_NAME" | grep -q "lib/arm64-v8a/"; then
             echo "ERROR: el APK todavia contiene arm64"; exit 1
           fi
           unzip -l "out/$APK_NAME" | grep -q "lib/armeabi-v7a/libgodot_android.so"
+
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          "${BT}apksigner" verify --print-certs "out/$APK_NAME" > logs/firma.txt
+          CERT=$(grep -m1 "certificate SHA-256 digest" logs/firma.txt | awk '{print $NF}')
+          MIN_SDK=$("${BT}aapt2" dump badging "out/$APK_NAME" | sed -n "s/^sdkVersion:'\([0-9]*\)'.*/\1/p" | head -1)
+          echo "CERT_SHA256=$CERT" >> "$GITHUB_ENV"
+          echo "MIN_SDK=$MIN_SDK" >> "$GITHUB_ENV"
           {
             echo "## APK de 32 bits listo"
             echo ""
+            echo "- Version: \`$VERSION_NAME\` (codigo $VERSION_CODE)"
+            echo "- Android minimo: API $MIN_SDK"
+            echo "- Firma: **$FIRMA**"
+            echo "- Huella SHA-256 del certificado: \`$CERT\`"
+            echo "- Medidor de FPS incluido: $METER_ON"
+            if [ "$FIRMA" = "temporal" ]; then
+              echo ""
+              echo "> Firma temporal: desinstala la version anterior antes de instalar esta."
+            fi
+            echo ""
             echo '```'
-            "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "out/$APK_NAME" | grep -E "^package:|^sdkVersion|^native-code" || true
+            "${BT}aapt2" dump badging "out/$APK_NAME" | grep -E "^package:|^sdkVersion|^native-code" || true
             ls -lh "out/$APK_NAME"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -407,20 +916,72 @@ jobs:
           path: out/*.apk
           retention-days: 30
 
-      - name: Publicar en Releases
-        if: ${{ inputs.publish_release }}
+      - name: Crear el borrador de release
+        id: rel
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          TIPO: ${{ inputs.tipo }}
+          RENDERER: ${{ inputs.renderer }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          TAG="android32-build-${{ github.run_number }}"
-          gh release create "$TAG" "out/$APK_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Android 32 bits - build ${{ github.run_number }}" \
-            --notes "Version NO oficial de 32 bits (armeabi-v7a). Firmada con una clave temporal: hay que volver a firmarla antes de usarla de forma definitiva." \
-            --prerelease
-          echo "Release creado: $TAG" >> "$GITHUB_STEP_SUMMARY"
+          set -e
+          cd out
+          sha256sum "$APK_NAME" > SHA256SUMS.txt
+          SUM=$(cut -d' ' -f1 SHA256SUMS.txt)
+
+          if [ "$TIPO" = "prueba" ]; then
+            gh release create "prueba-${RUN_NUMBER}" "$APK_NAME" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+              --title "PRUEBA ${VERSION_NAME} (build ${RUN_NUMBER})" \
+              --notes "APK de prueba (firma: ${FIRMA}). No publicar."
+            echo "Borrador de prueba creado: prueba-${RUN_NUMBER}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          cat > notes.md <<'NOTES'
+          **Unofficial 32-bit (armeabi-v7a) build** of the Android port of *Super Mario Bros. Remastered*, for older Android devices that cannot run the 64-bit builds. It is not made, endorsed or supported by the original authors or by Nintendo. If your device is 64-bit, use the original 64-bit builds instead.
+
+          ## Before you install
+          - You must provide your own Super Mario Bros. ROM file; the game asks you to select it. The ROM is not included.
+          - Requires Android API level @@MIN_SDK@@ or newer, 32-bit ARM (armeabi-v7a).
+          - Enable "install unknown apps" for your browser or file manager to install the APK.
+          - Builds are signed with one fixed key, so future releases update over this one. Test builds from earlier (different signature) must be uninstalled first.
+
+          ## Differences from the 64-bit build
+          - Only the armeabi-v7a library is included (no arm64).
+          - Renderer: @@RENDERER@@.
+          - Animated GIF icons for resource packs are disabled (the GIF extension has no 32-bit version).
+          - The shader pre-bake step is turned off for this build.
+          - Includes an on-device crash reporter: if the app closes unexpectedly, the next launch shows a report you can copy and attach to a bug report. Holding 3 fingers on the screen for 2 seconds shows the current log.
+          - Performance can be lower on low-end devices.
+
+          ## Source code and license
+          Licensed under GPL-3.0, like the project it is based on. The exact source of this release is the tag @@TAG@@ of @@REPO_URL@@ , built with the workflow in `.github/workflows/android-32bit.yml`, which applies the changes listed above at build time.
+
+          ## Credits
+          - Super Mario Bros. Remastered by [JoeMama](https://github.com/JHDev2006) and [its contributors](https://github.com/JHDev2006/Super-Mario-Bros.-Remastered-Public/graphs/contributors).
+          - Android port by [mircey](https://github.com/mircey/super-mario-bros.-remastered-android); this build is based on [mircowuffwuff/super-mario-bros.-remastered-android](https://github.com/mircowuffwuff/super-mario-bros.-remastered-android).
+          - 32-bit Godot export libraries from [mircey/Godot-Android-Export-Template-libs](https://github.com/mircey/Godot-Android-Export-Template-libs).
+
+          ## Verify the download
+          SHA-256 of the APK: `@@SUM@@`
+          Signing certificate SHA-256: `@@CERT@@`
+          NOTES
+          TAG="v${ORIG_NAME}-armv7-${RUN_NUMBER}"
+          sed -i "s|@@MIN_SDK@@|${MIN_SDK}|; s|@@RENDERER@@|${RENDERER}|; s|@@TAG@@|${TAG}|; s|@@REPO_URL@@|${REPO_URL}|; s|@@SUM@@|${SUM}|; s|@@CERT@@|${CERT_SHA256}|" notes.md
+          if grep -q '@@' notes.md; then echo "ERROR: faltan datos en las notas"; exit 1; fi
+
+          gh release create "$TAG" "$APK_NAME" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Super Mario Bros. Remastered - Android 32-bit (unofficial) v${ORIG_NAME}" \
+            --notes-file notes.md
+          {
+            echo ""
+            echo "### Borrador de release creado: \`$TAG\`"
+            echo "Ve a Releases, abre el borrador, revisa el texto y toca **Publish release**."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Resumen de errores y registros
         if: always()
@@ -432,6 +993,10 @@ jobs:
             grep -h -n -E "ERROR|FAILED|error:|Exception|BUILD FAILED" logs/*.log 2>/dev/null | head -40 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.rel.outcome }}" = "failure" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "### AVISO: no se pudo crear el borrador de release. El APK si esta en Artifacts (abajo)." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Subir los registros de la compilacion
         if: always()

@@ -38,6 +38,17 @@ on:
         description: "Reporte de fallos dentro de la app"
         type: boolean
         default: true
+      ajustes_ligeros:
+        description: "Instalaciones nuevas empiezan con sombras apagadas y modo grafico original (mas rapido en celulares viejos)"
+        type: boolean
+        default: true
+      render_thread:
+        description: "EXPERIMENTAL: dibujar en otro hilo. Puede subir los FPS o fallar. Dejar en automatico salvo para probar"
+        type: choice
+        default: automatico
+        options:
+          - automatico
+          - multihilo
 
 env:
   GODOT_VERSION: "4.5-beta3"
@@ -92,6 +103,8 @@ jobs:
           RENDERER: ${{ inputs.renderer }}
           CRASH_REPORTER: ${{ inputs.crash_reporter }}
           FPS_METER: ${{ inputs.fps_meter }}
+          LIGHT: ${{ inputs.ajustes_ligeros }}
+          RENDER_THREAD: ${{ inputs.render_thread }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -e
@@ -125,6 +138,24 @@ jobs:
           sed -i 's|^file_logging/max_log_files=0|file_logging/enable_file_logging=true\nfile_logging/max_log_files=5|' project.godot
           grep -q '^file_logging/enable_file_logging=true' project.godot
 
+          # 5b) Ajustes ligeros por defecto (solo para instalaciones nuevas;
+          #     quien ya tiene un archivo de ajustes conserva los suyos)
+          if [ "$LIGHT" = "true" ]; then
+            sed -i 's|^\t\t"drop_shadows": 1,|\t\t"drop_shadows": 0,|; s|^\t\t"visuals": 1,|\t\t"visuals": 0,|' Scripts/Classes/Singletons/SettingsManager.gd
+            grep -q '"drop_shadows": 0,' Scripts/Classes/Singletons/SettingsManager.gd
+            grep -q '"visuals": 0,' Scripts/Classes/Singletons/SettingsManager.gd
+          fi
+
+          # 5c) EXPERIMENTAL: dibujar en un hilo aparte
+          if [ "$RENDER_THREAD" = "multihilo" ]; then
+            grep -q '^\[rendering\]' project.godot
+            if grep -q 'threads/thread_model' project.godot; then
+              echo "ERROR: el proyecto ya define thread_model"; exit 1
+            fi
+            sed -i '/^\[rendering\]/a driver/threads/thread_model=2' project.godot
+            grep -q '^driver/threads/thread_model=2' project.godot
+          fi
+
           # 6) Version: el codigo sube con cada compilacion (asi se puede actualizar encima)
           ORIG_NAME=$(sed -n 's|^version/name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
           ORIG_CODE=$(sed -n 's|^version/code=\([0-9]*\)$|\1|p' export_presets.cfg | head -1)
@@ -139,6 +170,8 @@ jobs:
             echo "VERSION_CODE=$VERSION_CODE"
             echo "APK_NAME=smb1r-android-armeabi-v7a-v${ORIG_NAME}.apk"
             echo "METER_ON=$FPS_METER"
+            echo "LIGHT_ON=$LIGHT"
+            echo "RT=$RENDER_THREAD"
           } >> "$GITHUB_ENV"
 
           # 7) Reporte de fallos dentro de la app
@@ -432,7 +465,8 @@ jobs:
           var _recording := false
           var _rec_start_us := 0
           var _rec_dt := PackedFloat32Array()
-          var _rec_scenes := {}      # scene name -> PackedFloat32Array of frame times (ms)
+          var _rec_levels := {}      # level name -> Array of frame times (ms)
+          var _rec_themes := {}      # theme name -> Array of frame times (ms)
           var _rec_skipped := 0
           var _mon_n := 0
           var _mon_process := 0.0
@@ -440,7 +474,7 @@ jobs:
           var _mon_draw := 0.0
           var _mon_objects := 0.0
           var _mon_vmem := 0.0
-          var _mon_static := 0.0
+          var _mon_nodes := 0.0
           var _mon_timer := 0.0
 
 
@@ -490,12 +524,9 @@ jobs:
 
               if _recording:
                   _rec_dt.append(dt_ms)
-                  var scene_name := _current_scene_name()
-                  if not _rec_scenes.has(scene_name):
-                      _rec_scenes[scene_name] = PackedFloat32Array()
-                  var arr: PackedFloat32Array = _rec_scenes[scene_name]
-                  arr.append(dt_ms)
-                  _rec_scenes[scene_name] = arr
+                  var ctx := _context()
+                  _append_to(_rec_levels, ctx[0], dt_ms)
+                  _append_to(_rec_themes, ctx[1], dt_ms)
                   _mon_timer += dt_ms / 1000.0
                   if _mon_timer >= 0.25:
                       _mon_timer = 0.0
@@ -514,45 +545,71 @@ jobs:
               _mon_draw += Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)
               _mon_objects += Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)
               _mon_vmem += Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED)
-              _mon_static += Performance.get_monitor(Performance.MEMORY_STATIC)
+              _mon_nodes += Performance.get_monitor(Performance.OBJECT_NODE_COUNT)
 
 
-          func _current_scene_name() -> String:
-              var scene := get_tree().current_scene
-              if scene == null:
-                  return "(no scene)"
-              var path := scene.scene_file_path
-              if path == "":
-                  return scene.name
-              return path.get_file().get_basename()
+          func _context() -> Array:
+              # The game runs inside a "Wrapper" scene, so current_scene is always "Wrapper".
+              # The real level is Global.current_level (null on menus and transitions).
+              var g := get_node_or_null("/root/Global")
+              if g == null:
+                  return ["(unknown)", "(unknown)"]
+              var lvl = g.get("current_level")
+              if typeof(lvl) != TYPE_OBJECT or not is_instance_valid(lvl):
+                  return ["menu / other", "menu / other"]
+              var theme := str(g.get("level_theme"))
+              var level_name := "%s %s-%s %s" % [str(lvl.get("campaign")), str(lvl.get("world_id")), str(lvl.get("level_id")), theme]
+              return [level_name, theme]
+
+
+          func _append_to(dict: Dictionary, key: String, value: float) -> void:
+              if not dict.has(key):
+                  dict[key] = []
+              dict[key].append(value)
 
 
           func _stats(dts: PackedFloat32Array) -> Dictionary:
               var n := dts.size()
+              var out := {
+                  "n": n, "avg_fps": 0.0, "clean_fps": 0.0, "low1_fps": 0.0, "min_fps": 0.0,
+                  "worst_ms": 0.0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "slow_pct": 0.0,
+                  "h100": 0, "h250": 0, "total_ms": 0.0,
+              }
               if n == 0:
-                  return {"n": 0, "avg_fps": 0.0, "low1_fps": 0.0, "min_fps": 0.0, "worst_ms": 0.0, "hitch_pct": 0.0, "total_ms": 0.0}
+                  return out
               var sorted := dts.duplicate()
               sorted.sort()
               var total := 0.0
-              var hitches := 0
+              var clean_total := 0.0
+              var clean_n := 0
+              var slow := 0
               for v in dts:
                   total += v
                   if v > HITCH_MS:
-                      hitches += 1
+                      slow += 1
+                  if v > 100.0:
+                      out["h100"] += 1
+                  if v > 250.0:
+                      out["h250"] += 1
+                  else:
+                      clean_total += v
+                      clean_n += 1
               var worst_count := maxi(1, int(ceil(n * 0.01)))
               var worst_sum := 0.0
               for i in worst_count:
                   worst_sum += sorted[n - 1 - i]
               var worst_ms: float = sorted[n - 1]
-              return {
-                  "n": n,
-                  "avg_fps": 1000.0 * n / total,
-                  "low1_fps": 1000.0 / (worst_sum / worst_count),
-                  "min_fps": 1000.0 / worst_ms,
-                  "worst_ms": worst_ms,
-                  "hitch_pct": 100.0 * hitches / n,
-                  "total_ms": total,
-              }
+              out["avg_fps"] = 1000.0 * n / total
+              out["clean_fps"] = 1000.0 * clean_n / clean_total if clean_n > 0 else 0.0
+              out["low1_fps"] = 1000.0 / (worst_sum / worst_count)
+              out["min_fps"] = 1000.0 / worst_ms
+              out["worst_ms"] = worst_ms
+              out["p50"] = sorted[int(n * 0.50)]
+              out["p95"] = sorted[mini(n - 1, int(n * 0.95))]
+              out["p99"] = sorted[mini(n - 1, int(n * 0.99))]
+              out["slow_pct"] = 100.0 * slow / n
+              out["total_ms"] = total
+              return out
 
 
           func _refresh_label() -> void:
@@ -588,7 +645,8 @@ jobs:
               _recording = true
               _rec_start_us = Time.get_ticks_usec()
               _rec_dt = PackedFloat32Array()
-              _rec_scenes = {}
+              _rec_levels = {}
+              _rec_themes = {}
               _rec_skipped = 0
               _mon_n = 0
               _mon_process = 0.0
@@ -596,7 +654,7 @@ jobs:
               _mon_draw = 0.0
               _mon_objects = 0.0
               _mon_vmem = 0.0
-              _mon_static = 0.0
+              _mon_nodes = 0.0
               _mon_timer = 0.0
               Input.vibrate_handheld(80)
 
@@ -617,23 +675,20 @@ jobs:
               var all := _stats(_rec_dt)
               var n := maxi(1, _mon_n)
               var lines := PackedStringArray()
-              lines.append("=== SMB1R PERFORMANCE REPORT (32-bit) ===")
-              lines.append("Duration: %.0f s | frames: %d | ignored gaps: %d" % [duration, all.n, _rec_skipped])
-              lines.append("FPS avg: %.1f | 1%% low: %.1f | min: %.1f" % [all.avg_fps, all.low1_fps, all.min_fps])
-              lines.append("Slow frames (>33 ms): %.1f%% | worst frame: %.0f ms" % [all.hitch_pct, all.worst_ms])
-              lines.append("Script time: %.2f ms | physics time: %.2f ms (per frame)" % [_mon_process / n, _mon_physics / n])
-              lines.append("Draw calls avg: %.0f | objects avg: %.0f" % [_mon_draw / n, _mon_objects / n])
-              lines.append("Video memory: %.0f MB | static memory: %.0f MB" % [_mon_vmem / 1048576.0, _mon_static / 1048576.0])
+              lines.append("=== SMB1R PERFORMANCE REPORT v2 (32-bit) ===")
+              lines.append("Duration: %.0f s | frames: %d | gaps >1 s ignored: %d" % [duration, all.n, _rec_skipped])
+              lines.append("FPS avg: %.1f | without hitches >250 ms: %.1f | 1%% low: %.1f" % [all.avg_fps, all.clean_fps, all.low1_fps])
+              lines.append("Frame time ms: p50 %.1f | p95 %.1f | p99 %.1f | worst %.0f" % [all.p50, all.p95, all.p99, all.worst_ms])
+              lines.append("Slow frames (>33 ms): %.1f%% | hitches >100 ms: %d | >250 ms: %d" % [all.slow_pct, all.h100, all.h250])
+              lines.append("Main-thread frame time (sampled, includes render submission): %.1f ms | physics step: %.1f ms" % [_mon_process / n, _mon_physics / n])
+              lines.append("Draw calls avg: %.0f | render objects avg: %.0f | nodes avg: %.0f" % [_mon_draw / n, _mon_objects / n, _mon_nodes / n])
+              lines.append("Video memory avg: %.0f MB" % (_mon_vmem / n / 1048576.0))
               lines.append("")
               lines.append("--- By level ---")
-              var names: Array = _rec_scenes.keys()
-              names.sort()
-              for scene_name in names:
-                  var st := _stats(_rec_scenes[scene_name])
-                  if st.n < 30:
-                      continue
-                  lines.append("%s: %.0f s | avg %.1f | 1%%low %.1f | slow %.1f%%" % [
-                      scene_name, st.total_ms / 1000.0, st.avg_fps, st.low1_fps, st.hitch_pct])
+              lines.append_array(_group_lines(_rec_levels))
+              lines.append("")
+              lines.append("--- By theme ---")
+              lines.append_array(_group_lines(_rec_themes))
               lines.append("")
               lines.append("--- Settings ---")
               lines.append(_game_settings_line())
@@ -646,6 +701,21 @@ jobs:
               lines.append("Game version: " + FileAccess.get_file_as_string("res://version.txt").strip_edges())
               lines.append("Date: " + Time.get_datetime_string_from_system(false, true))
               return "\n".join(lines)
+
+
+          func _group_lines(groups: Dictionary) -> PackedStringArray:
+              var out := PackedStringArray()
+              var names: Array = groups.keys()
+              names.sort()
+              for group_name in names:
+                  var st := _stats(PackedFloat32Array(groups[group_name]))
+                  if st.n < 30:
+                      continue
+                  out.append("%s: %.0f s | avg %.1f | clean %.1f | p95 %.0f ms | slow %.1f%% | >250ms: %d" % [
+                      group_name, st.total_ms / 1000.0, st.avg_fps, st.clean_fps, st.p95, st.slow_pct, st.h250])
+              if out.is_empty():
+                  out.append("(not enough frames)")
+              return out
 
 
           func _game_settings_line() -> String:
@@ -898,6 +968,8 @@ jobs:
             echo "- Firma: **$FIRMA**"
             echo "- Huella SHA-256 del certificado: \`$CERT\`"
             echo "- Medidor de FPS incluido: $METER_ON"
+            echo "- Ajustes ligeros por defecto: $LIGHT_ON"
+            echo "- Hilo de dibujo: $RT"
             if [ "$FIRMA" = "temporal" ]; then
               echo ""
               echo "> Firma temporal: desinstala la version anterior antes de instalar esta."
@@ -952,6 +1024,7 @@ jobs:
           ## Differences from the 64-bit build
           - Only the armeabi-v7a library is included (no arm64).
           - Renderer: @@RENDERER@@.
+          @@LIGHT_NOTE@@
           - Animated GIF icons for resource packs are disabled (the GIF extension has no 32-bit version).
           - The shader pre-bake step is turned off for this build.
           - Includes an on-device crash reporter: if the app closes unexpectedly, the next launch shows a report you can copy and attach to a bug report. Holding 3 fingers on the screen for 2 seconds shows the current log.
@@ -970,6 +1043,11 @@ jobs:
           Signing certificate SHA-256: `@@CERT@@`
           NOTES
           TAG="v${ORIG_NAME}-armv7-${RUN_NUMBER}"
+          if [ "$LIGHT_ON" = "true" ]; then
+            sed -i 's|@@LIGHT_NOTE@@|- New installs start with drop shadows off and the original pixel-perfect rendering mode, which run much faster on low-end devices. Both can be changed in the Video settings.|' notes.md
+          else
+            sed -i '/@@LIGHT_NOTE@@/d' notes.md
+          fi
           sed -i "s|@@MIN_SDK@@|${MIN_SDK}|; s|@@RENDERER@@|${RENDERER}|; s|@@TAG@@|${TAG}|; s|@@REPO_URL@@|${REPO_URL}|; s|@@SUM@@|${SUM}|; s|@@CERT@@|${CERT_SHA256}|" notes.md
           if grep -q '@@' notes.md; then echo "ERROR: faltan datos en las notas"; exit 1; fi
 

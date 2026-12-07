@@ -42,6 +42,10 @@ on:
         description: "Instalaciones nuevas empiezan con sombras apagadas y modo grafico original (mas rapido en celulares viejos)"
         type: boolean
         default: true
+      optimizar_sprites:
+        description: "Optimiza el script de los sprites animados (mismo comportamiento, menos trabajo por fotograma; ayuda en niveles con muchos bloques)"
+        type: boolean
+        default: true
       render_thread:
         description: "NO USAR multihilo: en el Redmi 9A hace que el juego se cierre al abrir. Dejar en automatico"
         type: choice
@@ -105,6 +109,7 @@ jobs:
           FPS_METER: ${{ inputs.fps_meter }}
           LIGHT: ${{ inputs.ajustes_ligeros }}
           RENDER_THREAD: ${{ inputs.render_thread }}
+          SPRITES: ${{ inputs.optimizar_sprites }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -e
@@ -156,6 +161,52 @@ jobs:
             grep -q '^driver/threads/thread_model=2' project.godot
           fi
 
+          # 5d) Sprites animados mas baratos (mismo comportamiento)
+          if [ "$SPRITES" = "true" ]; then
+            F=Scripts/Parts/BetterAnimatedSprite.gd
+            grep -q 'func on_frame_changed' "$F"
+            grep -q 'position.y = -(texture.get_height() / 2.0)' "$F"
+            cat > "$F" <<'SPEOF'
+          class_name BetterAnimatedSprite2D
+          extends AnimatedSprite2D
+
+          # Optimized for the 32-bit build. Same result as the original script: the sprite
+          # is kept at y = -(frame height / 2), but the texture is only looked up when the
+          # animation/frame changes and position is only written when the value differs
+          # (writing it every frame marks the transform as changed for ~400 sprites).
+
+          @export var do_offset := true
+
+          var _k_anim: StringName = &""
+          var _k_frame := -1
+          var _k_frames: SpriteFrames = null
+          var _has_offset := false
+          var _offset_y := 0.0
+
+          func _process(_delta: float) -> void:
+              if not do_offset:
+                  return
+              if frame != _k_frame or animation != _k_anim or sprite_frames != _k_frames:
+                  on_frame_changed()
+              elif _has_offset and position.y != _offset_y:
+                  position.y = _offset_y
+
+          func on_frame_changed() -> void:
+              _k_anim = animation
+              _k_frame = frame
+              _k_frames = sprite_frames
+              _has_offset = false
+              if sprite_frames == null: return
+              var texture = sprite_frames.get_frame_texture(animation, frame)
+              if texture != null:
+                  _offset_y = -(texture.get_height() / 2.0)
+                  _has_offset = true
+                  if position.y != _offset_y:
+                      position.y = _offset_y
+          SPEOF
+            grep -q '_has_offset' "$F"
+          fi
+
           # 6) Version: el codigo sube con cada compilacion (asi se puede actualizar encima)
           ORIG_NAME=$(sed -n 's|^version/name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
           ORIG_CODE=$(sed -n 's|^version/code=\([0-9]*\)$|\1|p' export_presets.cfg | head -1)
@@ -171,6 +222,7 @@ jobs:
             echo "APK_NAME=smb1r-android-armeabi-v7a-v${ORIG_NAME}.apk"
             echo "METER_ON=$FPS_METER"
             echo "LIGHT_ON=$LIGHT"
+            echo "SPRITES_ON=$SPRITES"
             echo "RT=$RENDER_THREAD"
           } >> "$GITHUB_ENV"
 
@@ -1101,6 +1153,7 @@ jobs:
             echo "- Medidor de FPS incluido: $METER_ON"
             echo "- Ajustes ligeros por defecto: $LIGHT_ON"
             echo "- Hilo de dibujo: $RT"
+            echo "- Sprites optimizados: $SPRITES_ON"
             if [ "$FIRMA" = "temporal" ]; then
               echo ""
               echo "> Firma temporal: desinstala la version anterior antes de instalar esta."

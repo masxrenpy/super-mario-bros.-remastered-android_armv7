@@ -548,10 +548,18 @@ jobs:
               _mon_nodes += Performance.get_monitor(Performance.OBJECT_NODE_COUNT)
 
 
+          var _global: Node = null
+
+
           func _context() -> Array:
               # The game runs inside a "Wrapper" scene, so current_scene is always "Wrapper".
               # The real level is Global.current_level (null on menus and transitions).
-              var g := get_node_or_null("/root/Global")
+              # Global reparents itself into the game SubViewport, so /root/Global may not exist.
+              if _global == null or not is_instance_valid(_global):
+                  _global = get_node_or_null("/root/Global")
+                  if _global == null:
+                      _global = get_tree().root.find_child("Global", true, false)
+              var g := _global
               if g == null:
                   return ["(unknown)", "(unknown)"]
               var lvl = g.get("current_level")

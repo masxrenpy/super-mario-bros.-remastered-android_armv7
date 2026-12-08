@@ -46,6 +46,10 @@ on:
         description: "Optimiza el script de los sprites animados (mismo comportamiento, menos trabajo por fotograma; ayuda en niveles con muchos bloques)"
         type: boolean
         default: true
+      dormir_bloques:
+        description: "Los sprites de los bloques de ladrillo se duermen cuando el bloque sale de pantalla (hoy siguen animandose siempre). Mismo aspecto, menos trabajo"
+        type: boolean
+        default: true
       render_thread:
         description: "NO USAR multihilo: en el Redmi 9A hace que el juego se cierre al abrir. Dejar en automatico"
         type: choice
@@ -110,6 +114,7 @@ jobs:
           LIGHT: ${{ inputs.ajustes_ligeros }}
           RENDER_THREAD: ${{ inputs.render_thread }}
           SPRITES: ${{ inputs.optimizar_sprites }}
+          BLOCKS_SLEEP: ${{ inputs.dormir_bloques }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -e
@@ -207,6 +212,16 @@ jobs:
             grep -q '_has_offset' "$F"
           fi
 
+          # 5e) Los sprites de los ladrillos heredan el modo de proceso del bloque
+          #     (asi se duermen junto con el bloque cuando esta fuera de pantalla)
+          if [ "$BLOCKS_SLEEP" = "true" ]; then
+            F=Scenes/Prefabs/Blocks/BrickBlocks/BrickBlock.tscn
+            grep -q '^\[node name="Sprite" type="AnimatedSprite2D" parent="."\]$' "$F"
+            sed -i '/^\[node name="Sprite" type="AnimatedSprite2D" parent="."\]$/{n;/^process_mode = 1$/d;}' "$F"
+            grep -A1 '^\[node name="Sprite" type="AnimatedSprite2D" parent="."\]$' "$F" | grep -q '^process_mode' && { echo "ERROR: no se pudo quitar process_mode del sprite del ladrillo"; exit 1; }
+            grep -q '^\[node name="Sprite" type="AnimatedSprite2D"' "$F"
+          fi
+
           # 6) Version: el codigo sube con cada compilacion (asi se puede actualizar encima)
           ORIG_NAME=$(sed -n 's|^version/name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
           ORIG_CODE=$(sed -n 's|^version/code=\([0-9]*\)$|\1|p' export_presets.cfg | head -1)
@@ -223,6 +238,7 @@ jobs:
             echo "METER_ON=$FPS_METER"
             echo "LIGHT_ON=$LIGHT"
             echo "SPRITES_ON=$SPRITES"
+            echo "BLOCKS_ON=$BLOCKS_SLEEP"
             echo "RT=$RENDER_THREAD"
           } >> "$GITHUB_ENV"
 
@@ -1202,6 +1218,7 @@ jobs:
             echo "- Ajustes ligeros por defecto: $LIGHT_ON"
             echo "- Hilo de dibujo: $RT"
             echo "- Sprites optimizados: $SPRITES_ON"
+            echo "- Bloques que se duermen: $BLOCKS_ON"
             if [ "$FIRMA" = "temporal" ]; then
               echo ""
               echo "> Firma temporal: desinstala la version anterior antes de instalar esta."

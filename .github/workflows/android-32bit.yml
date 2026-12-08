@@ -532,6 +532,8 @@ jobs:
           var _mon_levels := {}      # level name -> [samples, process, physics, draw, objects, nodes]
           var _lvl_secs := {}        # level name -> seconds recorded
           var _snapshots := {}       # level name -> snapshot text
+          var _phys_levels := {}     # level name -> [frames, physics steps, frames with 2+ steps]
+          var _last_pf := 0
 
 
           func _ready() -> void:
@@ -563,6 +565,9 @@ jobs:
               var now := Time.get_ticks_usec()
               var dt_ms := float(now - _last_us) / 1000.0
               _last_us = now
+              var pf_now := Engine.get_physics_frames()
+              var pf_steps := pf_now - _last_pf
+              _last_pf = pf_now
 
               _update_gesture(delta)
 
@@ -584,6 +589,13 @@ jobs:
                   _append_to(_rec_levels, ctx[0], dt_ms)
                   _append_to(_rec_themes, ctx[1], dt_ms)
                   _lvl_secs[ctx[0]] = float(_lvl_secs.get(ctx[0], 0.0)) + dt_ms / 1000.0
+                  if not _phys_levels.has(ctx[0]):
+                      _phys_levels[ctx[0]] = [0, 0, 0]
+                  var ph: Array = _phys_levels[ctx[0]]
+                  ph[0] += 1
+                  ph[1] += pf_steps
+                  if pf_steps >= 2:
+                      ph[2] += 1
                   if not _snapshots.has(ctx[0]) and float(_lvl_secs[ctx[0]]) >= SNAPSHOT_AFTER_S and ctx[1] != "menu / other" and ctx[1] != "(unknown)":
                       _snapshots[ctx[0]] = _take_snapshot()
                   _mon_timer += dt_ms / 1000.0
@@ -603,6 +615,9 @@ jobs:
               var draw := Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)
               var objects := Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)
               var nodes := Performance.get_monitor(Performance.OBJECT_NODE_COUNT)
+              var p2d_active := Performance.get_monitor(Performance.PHYSICS_2D_ACTIVE_OBJECTS)
+              var p2d_pairs := Performance.get_monitor(Performance.PHYSICS_2D_COLLISION_PAIRS)
+              var p2d_islands := Performance.get_monitor(Performance.PHYSICS_2D_ISLAND_COUNT)
               _mon_n += 1
               _mon_process += process_ms
               _mon_physics += physics_ms
@@ -611,7 +626,7 @@ jobs:
               _mon_vmem += Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED)
               _mon_nodes += nodes
               if not _mon_levels.has(level_name):
-                  _mon_levels[level_name] = [0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                  _mon_levels[level_name] = [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
               var a: Array = _mon_levels[level_name]
               a[0] += 1
               a[1] += process_ms
@@ -619,6 +634,9 @@ jobs:
               a[3] += draw
               a[4] += objects
               a[5] += nodes
+              a[6] += p2d_active
+              a[7] += p2d_pairs
+              a[8] += p2d_islands
 
 
           # One-time walk of the scene tree: which scripts really run every frame.
@@ -629,13 +647,33 @@ jobs:
               var has_lvl: bool = typeof(lvl) == TYPE_OBJECT and is_instance_valid(lvl)
               var inside := {}
               var outside := {}
-              var c := {"in_proc": 0, "in_phys": 0, "out_proc": 0, "out_phys": 0, "nodes": 0, "anim": 0, "sprites": 0, "particles": 0}
+              var c := {"in_proc": 0, "in_phys": 0, "out_proc": 0, "out_phys": 0, "nodes": 0, "anim": 0, "sprites": 0, "particles": 0,
+                  "bodies": 0, "static": 0, "areas": 0, "moving": 0, "bodies_asleep": 0, "shapes": 0, "shapes_off": 0, "spr_opt": 0, "spr_orig": 0}
               var stack: Array = [get_tree().root]
               while not stack.is_empty():
                   var n: Node = stack.pop_back()
                   stack.append_array(n.get_children())
                   c["nodes"] += 1
                   var can := n.can_process()
+                  if n is CollisionObject2D:
+                      c["bodies"] += 1
+                      if n is StaticBody2D:
+                          c["static"] += 1
+                      elif n is Area2D:
+                          c["areas"] += 1
+                      else:
+                          c["moving"] += 1
+                      if not can:
+                          c["bodies_asleep"] += 1
+                  elif n is CollisionShape2D:
+                      c["shapes"] += 1
+                      if (n as CollisionShape2D).disabled:
+                          c["shapes_off"] += 1
+                  elif n is AnimatedSprite2D and n.get_script() != null and _script_key(n) == "BetterAnimatedSprite.gd":
+                      if "_has_offset" in n:
+                          c["spr_opt"] += 1
+                      else:
+                          c["spr_orig"] += 1
                   if not can:
                       continue
                   var is_in: bool = has_lvl and (n == lvl or lvl.is_ancestor_of(n))
@@ -663,6 +701,8 @@ jobs:
                       c["in_phys" if is_in else "out_phys"] += 1
               var lines := PackedStringArray()
               lines.append("nodes in tree: %d | AnimationPlayer playing: %d | AnimatedSprite2D playing: %d | particles emitting: %d" % [c["nodes"], c["anim"], c["sprites"], c["particles"]])
+              lines.append("physics objects: %d (static %d, areas %d, moving %d; asleep %d) | shapes %d (disabled %d)" % [c["bodies"], c["static"], c["areas"], c["moving"], c["bodies_asleep"], c["shapes"], c["shapes_off"]])
+              lines.append("BetterAnimatedSprite script: optimized %d, original %d" % [c["spr_opt"], c["spr_orig"]])
               lines.append("inside level: _process %d, _physics_process %d | outside level (HUD, global): _process %d, _physics_process %d" % [c["in_proc"], c["in_phys"], c["out_proc"], c["out_phys"]])
               lines.append("top inside level (script: process/physics):")
               lines.append_array(_top_lines(inside, 8))
@@ -813,6 +853,8 @@ jobs:
               _mon_levels = {}
               _lvl_secs = {}
               _snapshots = {}
+              _phys_levels = {}
+              _last_pf = Engine.get_physics_frames()
               Input.vibrate_handheld(80)
 
 
@@ -832,7 +874,7 @@ jobs:
               var all := _stats(_rec_dt)
               var n := maxi(1, _mon_n)
               var lines := PackedStringArray()
-              lines.append("=== SMB1R PERFORMANCE REPORT v3 (32-bit) ===")
+              lines.append("=== SMB1R PERFORMANCE REPORT v4 (32-bit) ===")
               lines.append("Duration: %.0f s | frames: %d | gaps >1 s ignored: %d" % [duration, all.n, _rec_skipped])
               lines.append("FPS avg: %.1f | without hitches >250 ms: %.1f | 1%% low: %.1f" % [all.avg_fps, all.clean_fps, all.low1_fps])
               lines.append("Frame time ms: p50 %.1f | p95 %.1f | p99 %.1f | worst %.0f" % [all.p50, all.p95, all.p99, all.worst_ms])
@@ -879,8 +921,14 @@ jobs:
                   var k := maxi(1, int(a[0]))
                   if k < 8:
                       continue
-                  out.append("%s: main-thread %.1f ms | physics step %.1f ms | draw %.0f | objects %.0f | nodes %.0f | samples %d" % [
-                      level_name, a[1] / k, a[2] / k, a[3] / k, a[4] / k, a[5] / k, k])
+                  var steps_text := ""
+                  if _phys_levels.has(level_name):
+                      var ph: Array = _phys_levels[level_name]
+                      var fr := maxi(1, int(ph[0]))
+                      steps_text = " | physics steps per frame %.2f, frames with 2+ steps %.0f%%" % [float(ph[1]) / fr, 100.0 * float(ph[2]) / fr]
+                  out.append("%s: main-thread %.1f ms | physics step %.1f ms | draw %.0f | objects %.0f | nodes %.0f | samples %d%s" % [
+                      level_name, a[1] / k, a[2] / k, a[3] / k, a[4] / k, a[5] / k, k, steps_text])
+                  out.append("    physics 2D monitors: active %.0f | pairs %.0f | islands %.0f" % [a[6] / k, a[7] / k, a[8] / k])
               if out.is_empty():
                   out.append("(not enough samples)")
               return out

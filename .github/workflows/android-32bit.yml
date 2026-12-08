@@ -1274,10 +1274,29 @@ jobs:
           - Only the armeabi-v7a library is included (no arm64).
           - Renderer: @@RENDERER@@.
           @@LIGHT_NOTE@@
+          @@SPRITES_NOTE@@
+          @@BLOCKS_NOTE@@
           - Animated GIF icons for resource packs are disabled (the GIF extension has no 32-bit version).
           - The shader pre-bake step is turned off for this build.
           - Includes an on-device crash reporter: if the app closes unexpectedly, the next launch shows a report you can copy and attach to a bug report. Holding 3 fingers on the screen for 2 seconds shows the current log.
-          - Performance can be lower on low-end devices.
+
+          @@PERF_START@@
+          ## Performance
+          Measured with the built-in FPS meter on one device (Redmi 9A: Helio G25, PowerVR GE8320, Android 10, 32-bit), following roughly the same route each time. Results vary with the device and with how you play.
+
+          | Level | Average FPS before | Average FPS after |
+          |---|---|---|
+          | SMB1 1-2 (underground) | 35.2 - 36.4 | 39.7 |
+          | SMB1 4-2 (underground) | 25.5 - 27.7 | 31.5 |
+          | SMB1 4-1 | 51.7 - 53.3 | 54.8 |
+
+          "Before" is the range of four earlier runs without the brick-block change; "after" is a single run with it. The levels with many brick blocks were the slowest; they are still not as smooth as the lighter levels.
+          @@PERF_END@@
+
+          ## Known limitations
+          - Underground levels with many blocks (for example 4-2 underground) still run below 60 FPS on low-end devices.
+          - Brief freezes (a fraction of a second, up to about one second) can happen a few times per session.
+          - Resource pack GIF icons are not shown.
 
           ## Source code and license
           Licensed under GPL-3.0, like the project it is based on. The exact source of this release is the tag @@TAG@@ of @@REPO_URL@@ , built with the workflow in `.github/workflows/android-32bit.yml`, which applies the changes listed above at build time.
@@ -1296,6 +1315,21 @@ jobs:
             sed -i 's|@@LIGHT_NOTE@@|- New installs start with drop shadows off and the original pixel-perfect rendering mode, which run much faster on low-end devices. Both can be changed in the Video settings.|' notes.md
           else
             sed -i '/@@LIGHT_NOTE@@/d' notes.md
+          fi
+          if [ "$SPRITES_ON" = "true" ]; then
+            sed -i 's|@@SPRITES_NOTE@@|- The animated-sprite script is cheaper to run (same behaviour, less work per frame).|' notes.md
+          else
+            sed -i '/@@SPRITES_NOTE@@/d' notes.md
+          fi
+          if [ "$BLOCKS_ON" = "true" ]; then
+            sed -i 's|@@BLOCKS_NOTE@@|- Brick-block sprites now stop animating while their block is off screen, instead of running all the time. This makes levels with hundreds of bricks faster.|' notes.md
+          else
+            sed -i '/@@BLOCKS_NOTE@@/d' notes.md
+          fi
+          if [ "$SPRITES_ON" = "true" ] && [ "$BLOCKS_ON" = "true" ]; then
+            sed -i '/@@PERF_START@@/d; /@@PERF_END@@/d' notes.md
+          else
+            sed -i '/@@PERF_START@@/,/@@PERF_END@@/d' notes.md
           fi
           sed -i "s|@@MIN_SDK@@|${MIN_SDK}|; s|@@RENDERER@@|${RENDERER}|; s|@@TAG@@|${TAG}|; s|@@REPO_URL@@|${REPO_URL}|; s|@@SUM@@|${SUM}|; s|@@CERT@@|${CERT_SHA256}|" notes.md
           if grep -q '@@' notes.md; then echo "ERROR: faltan datos en las notas"; exit 1; fi

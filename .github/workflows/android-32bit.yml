@@ -1353,6 +1353,11 @@ jobs:
             echo '```'
             grep -h -n -E "ERROR|FAILED|error:|Exception|BUILD FAILED" logs/*.log 2>/dev/null | head -40 || true
             echo '```'
+            echo ""
+            echo "### Causa del fallo de Gradle (si la hay)"
+            echo '```'
+            grep -h -B2 -A14 -E "What went wrong|Execution failed for task|Could not resolve|Could not download|Keystore|keystore" logs/export.log 2>/dev/null | head -60 || true
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.rel.outcome }}" = "failure" ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"

@@ -51,7 +51,7 @@ on:
         type: boolean
         default: true
       mods_sin_root:
-        description: "Mods: usar la carpeta Android/data/<paquete>/files/mods (se abre con el administrador de archivos, sin root). Solo en Android"
+        description: "Sin root: mods, paquetes de recursos, personajes y niveles personalizados se instalan desde Android/data/<paquete>/files/ con el administrador de archivos"
         type: boolean
         default: true
       render_thread:
@@ -254,6 +254,116 @@ jobs:
           PYEOF
             grep -q '_get_android_mods_dir' addons/mod_loader/internal/path.gd
             grep -q "Android/data/${PKG}/files/mods" addons/mod_loader/internal/path.gd
+            # Paquetes de recursos / personajes / niveles: se copian al arrancar
+            mkdir -p addons/external_folders32
+            cat > addons/external_folders32/ExternalFolders32.gd <<'EFEOF'
+          extends Node
+          ## 32-bit Android build only (autoload).
+          ## Android does not let the user open the game's private folder (it needs root),
+          ## so anything placed in Android/data/<package>/files/<folder> is copied into the
+          ## game's own folder at startup. Only items that are not already there are copied.
+
+          const FOLDERS := ["resource_packs", "custom_characters", "custom_levels"]
+          const EXTERNAL_BASE := "/storage/emulated/0/Android/data/@@PKG@@/files"
+
+          var last_copied := 0
+          var last_skipped := 0
+          var last_errors := 0
+          var external_counts := {}
+
+
+          func _enter_tree() -> void:
+              if OS.get_name() != "Android" or OS.has_feature("editor"):
+                  return
+              for folder: String in FOLDERS:
+                  var ext: String = EXTERNAL_BASE.path_join(folder)
+                  DirAccess.make_dir_recursive_absolute(ext)
+                  if not DirAccess.dir_exists_absolute(ext):
+                      continue
+                  var dst: String = "user://" + folder
+                  DirAccess.make_dir_recursive_absolute(dst)
+                  var count := 0
+                  for dir_name in DirAccess.get_directories_at(ext):
+                      count += 1
+                      if dir_name.ends_with(".importing"):
+                          continue
+                      var target: String = dst.path_join(dir_name)
+                      if DirAccess.dir_exists_absolute(target):
+                          last_skipped += 1
+                          continue
+                      var temp: String = target + ".importing"
+                      _remove_dir(temp)
+                      if _copy_dir(ext.path_join(dir_name), temp) and DirAccess.rename_absolute(temp, target) == OK:
+                          last_copied += 1
+                      else:
+                          last_errors += 1
+                          _remove_dir(temp)
+                  for file_name in DirAccess.get_files_at(ext):
+                      count += 1
+                      var file_target: String = dst.path_join(file_name)
+                      if FileAccess.file_exists(file_target):
+                          last_skipped += 1
+                      elif DirAccess.copy_absolute(ext.path_join(file_name), file_target) == OK:
+                          last_copied += 1
+                      else:
+                          last_errors += 1
+                  external_counts[folder] = count
+              print("ExternalFolders32: copied %d, already present %d, errors %d" % [last_copied, last_skipped, last_errors])
+
+
+          func _copy_dir(src: String, dst: String) -> bool:
+              DirAccess.make_dir_recursive_absolute(dst)
+              if not DirAccess.dir_exists_absolute(dst):
+                  return false
+              for file_name in DirAccess.get_files_at(src):
+                  if DirAccess.copy_absolute(src.path_join(file_name), dst.path_join(file_name)) != OK:
+                      return false
+              for dir_name in DirAccess.get_directories_at(src):
+                  if not _copy_dir(src.path_join(dir_name), dst.path_join(dir_name)):
+                      return false
+              return true
+
+
+          # Only ever called on a leftover "<name>.importing" folder created by this script.
+          func _remove_dir(path: String) -> void:
+              if not DirAccess.dir_exists_absolute(path):
+                  return
+              for file_name in DirAccess.get_files_at(path):
+                  DirAccess.remove_absolute(path.path_join(file_name))
+              for dir_name in DirAccess.get_directories_at(path):
+                  _remove_dir(path.path_join(dir_name))
+              DirAccess.remove_absolute(path)
+          EFEOF
+            sed -i "s|@@PKG@@|${PKG}|" addons/external_folders32/ExternalFolders32.gd
+            ! grep -q '@@' addons/external_folders32/ExternalFolders32.gd
+            sed -i '/^ModLoader=/a ExternalFolders32="*res://addons/external_folders32/ExternalFolders32.gd"' project.godot
+            grep -q '^ExternalFolders32=' project.godot
+            # El aviso del juego decia que hacia falta root: se corrige el texto
+            PKG="$PKG" python3 - <<'PYEOF2'
+          import csv, io
+          p = "Resources/Locale/locale.csv"
+          raw = open(p, encoding="utf-8", newline="").read()
+          rows = list(csv.reader(io.StringIO(raw, newline="")))
+          w = io.StringIO(newline="")
+          csv.writer(w, lineterminator="\n").writerows(rows)
+          assert w.getvalue() == raw, "locale.csv cambio de formato"
+          pkg = __import__("os").environ["PKG"]
+          en = "COPY THE PACK FOLDERS WITH A FILE MANAGER TO ANDROID/DATA/%s/FILES/RESOURCE_PACKS, THEN RESTART THE GAME." % pkg.upper()
+          es = "COPIA LAS CARPETAS DE LOS PAQUETES CON UN ADMINISTRADOR DE ARCHIVOS A ANDROID/DATA/%s/FILES/RESOURCE_PACKS Y REINICIA EL JUEGO." % pkg.upper()
+          head = rows[0]
+          done = False
+          for r in rows:
+              if r and r[0] == "RESOURCE_PACK_WARNING_LOCATION":
+                  for j in range(2, len(r)):
+                      if r[j]:
+                          r[j] = es if head[j] == "es" else en
+                  done = True
+          assert done
+          out = io.StringIO(newline="")
+          csv.writer(out, lineterminator="\n").writerows(rows)
+          open(p, "w", encoding="utf-8", newline="").write(out.getvalue())
+          PYEOF2
+            grep -q "ANDROID/DATA/${PKG^^}/FILES/RESOURCE_PACKS" Resources/Locale/locale.csv
           fi
 
           # 6) Version: el codigo sube con cada compilacion (asi se puede actualizar encima)
@@ -970,6 +1080,11 @@ jobs:
               var out := PackedStringArray()
               out.append("Executable path: " + OS.get_executable_path())
               out.append("User data dir: " + OS.get_user_data_dir())
+              var ef := get_node_or_null("/root/ExternalFolders32")
+              if ef != null:
+                  out.append("Folder import (resource packs, characters, levels): copied %s, already present %s, errors %s | items found per folder: %s" % [str(ef.get("last_copied")), str(ef.get("last_skipped")), str(ef.get("last_errors")), str(ef.get("external_counts"))])
+              else:
+                  out.append("Folder import: not active")
               var path_script = load("res://addons/mod_loader/internal/path.gd")
               var store := get_node_or_null("/root/ModLoaderStore")
               if path_script == null or store == null:

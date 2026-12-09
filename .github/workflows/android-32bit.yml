@@ -50,6 +50,10 @@ on:
         description: "Los sprites de los bloques de ladrillo se duermen cuando el bloque sale de pantalla (hoy siguen animandose siempre). Mismo aspecto, menos trabajo"
         type: boolean
         default: true
+      mods_sin_root:
+        description: "Mods: usar la carpeta Android/data/<paquete>/files/mods (se abre con el administrador de archivos, sin root). Solo en Android"
+        type: boolean
+        default: true
       render_thread:
         description: "NO USAR multihilo: en el Redmi 9A hace que el juego se cierre al abrir. Dejar en automatico"
         type: choice
@@ -115,6 +119,7 @@ jobs:
           RENDER_THREAD: ${{ inputs.render_thread }}
           SPRITES: ${{ inputs.optimizar_sprites }}
           BLOCKS_SLEEP: ${{ inputs.dormir_bloques }}
+          MODS_FOLDER: ${{ inputs.mods_sin_root }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -e
@@ -222,6 +227,35 @@ jobs:
             grep -q '^\[node name="Sprite" type="AnimatedSprite2D"' "$F"
           fi
 
+          # 5f) Carpeta de mods accesible sin root: en Android el mod loader buscaba
+          #     junto al ejecutable (no accesible); se usa Android/data/<paquete>/files/mods
+          if [ "$MODS_FOLDER" = "true" ]; then
+            PKG=$(sed -n 's|^package/unique_name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
+            test -n "$PKG"
+            PKG="$PKG" python3 - <<'PYEOF'
+          import os
+          p = "addons/mod_loader/internal/path.gd"
+          t = open(p).read()
+          old = 'static func get_path_to_mods() -> String:\n\tvar mods_folder_path := get_local_folder_dir("mods")\n'
+          assert t.count(old) == 1, "path.gd no tiene el formato esperado"
+          t = t.replace(old, old + '\tvar android_dir := _get_android_mods_dir()\n\tif android_dir != "":\n\t\tmods_folder_path = android_dir\n')
+          helper = (
+              '\n\n# Added for the 32-bit Android build: app-specific external folder, reachable with a file manager.\n'
+              'static func _get_android_mods_dir() -> String:\n'
+              '\tif OS.get_name() != "Android" or OS.has_feature("editor"):\n'
+              '\t\treturn ""\n'
+              '\tvar dir := "/storage/emulated/0/Android/data/' + os.environ["PKG"] + '/files/mods"\n'
+              '\tDirAccess.make_dir_recursive_absolute(dir)\n'
+              '\tif DirAccess.dir_exists_absolute(dir):\n'
+              '\t\treturn dir\n'
+              '\treturn ""\n'
+          )
+          open(p, "w").write(t.rstrip("\n") + "\n" + helper)
+          PYEOF
+            grep -q '_get_android_mods_dir' addons/mod_loader/internal/path.gd
+            grep -q "Android/data/${PKG}/files/mods" addons/mod_loader/internal/path.gd
+          fi
+
           # 6) Version: el codigo sube con cada compilacion (asi se puede actualizar encima)
           ORIG_NAME=$(sed -n 's|^version/name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
           ORIG_CODE=$(sed -n 's|^version/code=\([0-9]*\)$|\1|p' export_presets.cfg | head -1)
@@ -239,6 +273,7 @@ jobs:
             echo "LIGHT_ON=$LIGHT"
             echo "SPRITES_ON=$SPRITES"
             echo "BLOCKS_ON=$BLOCKS_SLEEP"
+            echo "MODS_ON=$MODS_FOLDER"
             echo "RT=$RENDER_THREAD"
           } >> "$GITHUB_ENV"
 
@@ -890,7 +925,7 @@ jobs:
               var all := _stats(_rec_dt)
               var n := maxi(1, _mon_n)
               var lines := PackedStringArray()
-              lines.append("=== SMB1R PERFORMANCE REPORT v4 (32-bit) ===")
+              lines.append("=== SMB1R PERFORMANCE REPORT v5 (32-bit) ===")
               lines.append("Duration: %.0f s | frames: %d | gaps >1 s ignored: %d" % [duration, all.n, _rec_skipped])
               lines.append("FPS avg: %.1f | without hitches >250 ms: %.1f | 1%% low: %.1f" % [all.avg_fps, all.clean_fps, all.low1_fps])
               lines.append("Frame time ms: p50 %.1f | p95 %.1f | p99 %.1f | worst %.0f" % [all.p50, all.p95, all.p99, all.worst_ms])
@@ -915,6 +950,9 @@ jobs:
                   lines.append("[" + str(level_name) + "]")
                   lines.append(_snapshots[level_name])
               lines.append("")
+              lines.append("--- Mods ---")
+              lines.append_array(_mods_lines())
+              lines.append("")
               lines.append("--- Settings ---")
               lines.append(_game_settings_line())
               lines.append("Engine max_fps: %d | physics ticks: %d | vsync mode: %d" % [
@@ -926,6 +964,32 @@ jobs:
               lines.append("Game version: " + FileAccess.get_file_as_string("res://version.txt").strip_edges())
               lines.append("Date: " + Time.get_datetime_string_from_system(false, true))
               return "\n".join(lines)
+
+
+          func _mods_lines() -> PackedStringArray:
+              var out := PackedStringArray()
+              out.append("Executable path: " + OS.get_executable_path())
+              out.append("User data dir: " + OS.get_user_data_dir())
+              var path_script = load("res://addons/mod_loader/internal/path.gd")
+              var store := get_node_or_null("/root/ModLoaderStore")
+              if path_script == null or store == null:
+                  out.append("(mod loader not found)")
+                  return out
+              var mods_dir := str(path_script.call("get_path_to_mods"))
+              var zips := 0
+              var dir_ok := DirAccess.dir_exists_absolute(mods_dir)
+              if dir_ok:
+                  for file_name in DirAccess.get_files_at(mods_dir):
+                      if file_name.to_lower().ends_with(".zip"):
+                          zips += 1
+              out.append("Mods folder used by the mod loader: %s | exists: %s | .zip files: %d" % [mods_dir, str(dir_ok), zips])
+              var loaded = store.get("mod_data")
+              if typeof(loaded) == TYPE_DICTIONARY:
+                  out.append("Mods loaded: %d %s" % [loaded.size(), str(loaded.keys())])
+              var opts = store.get("ml_options")
+              if typeof(opts) == TYPE_OBJECT and is_instance_valid(opts):
+                  out.append("Mod loader options: enable_mods=%s, load_from_local=%s" % [str(opts.get("enable_mods")), str(opts.get("load_from_local"))])
+              return out
 
 
           func _load_lines() -> PackedStringArray:
@@ -1219,6 +1283,7 @@ jobs:
             echo "- Hilo de dibujo: $RT"
             echo "- Sprites optimizados: $SPRITES_ON"
             echo "- Bloques que se duermen: $BLOCKS_ON"
+            echo "- Carpeta de mods sin root: $MODS_ON"
             if [ "$FIRMA" = "temporal" ]; then
               echo ""
               echo "> Firma temporal: desinstala la version anterior antes de instalar esta."

@@ -51,7 +51,7 @@ on:
         type: boolean
         default: true
       mods_sin_root:
-        description: "Sin root: mods, paquetes de recursos, personajes y niveles personalizados se instalan desde Android/data/<paquete>/files/ con el administrador de archivos"
+        description: "Sin root: mods, paquetes de recursos, personajes y niveles se instalan con el administrador de archivos (Android 11+: carpeta SMB1R, pide acceso a todos los archivos; Android 10: Android/data)"
         type: boolean
         default: true
       render_thread:
@@ -227,11 +227,15 @@ jobs:
             grep -q '^\[node name="Sprite" type="AnimatedSprite2D"' "$F"
           fi
 
-          # 5f) Carpeta de mods accesible sin root: en Android el mod loader buscaba
-          #     junto al ejecutable (no accesible); se usa Android/data/<paquete>/files/mods
+          # 5f) Carpetas sin root. Android 10 o menos: Android/data/<paquete>/files/.
+          #     Android 11 o mas: SMB1R/ en el almacenamiento (pide "acceso a todos los archivos")
           if [ "$MODS_FOLDER" = "true" ]; then
             PKG=$(sed -n 's|^package/unique_name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
             test -n "$PKG"
+            # Permiso de acceso a todos los archivos (solo tiene efecto en Android 11 o mas)
+            sed -i 's|^permissions/manage_external_storage=false|permissions/manage_external_storage=true|' export_presets.cfg
+            grep -q '^permissions/manage_external_storage=true' export_presets.cfg
+            # Carpeta de mods del mod loader
             PKG="$PKG" python3 - <<'PYEOF'
           import os
           p = "addons/mod_loader/internal/path.gd"
@@ -240,10 +244,26 @@ jobs:
           assert t.count(old) == 1, "path.gd no tiene el formato esperado"
           t = t.replace(old, old + '\tvar android_dir := _get_android_mods_dir()\n\tif android_dir != "":\n\t\tmods_folder_path = android_dir\n')
           helper = (
-              '\n\n# Added for the 32-bit Android build: app-specific external folder, reachable with a file manager.\n'
+              '\n\n# Added for the 32-bit Android build. Android 11+: SMB1R/mods in the phone storage (needs "All files access");\n'
+              '# otherwise the app-specific folder Android/data/<package>/files/mods. Both can be opened with a file manager.\n'
               'static func _get_android_mods_dir() -> String:\n'
               '\tif OS.get_name() != "Android" or OS.has_feature("editor"):\n'
               '\t\treturn ""\n'
+              '\tvar digits := ""\n'
+              '\tfor ch in OS.get_version():\n'
+              '\t\tif ch >= "0" and ch <= "9":\n'
+              '\t\t\tdigits += ch\n'
+              '\t\telse:\n'
+              '\t\t\tbreak\n'
+              '\tif int(digits) >= 30:\n'
+              '\t\tvar shared := "/storage/emulated/0/SMB1R/mods"\n'
+              '\t\tDirAccess.make_dir_recursive_absolute(shared)\n'
+              '\t\tvar test_path := shared.path_join(".write_test")\n'
+              '\t\tvar test_file := FileAccess.open(test_path, FileAccess.WRITE)\n'
+              '\t\tif test_file != null:\n'
+              '\t\t\ttest_file.close()\n'
+              '\t\t\tDirAccess.remove_absolute(test_path)\n'
+              '\t\t\treturn shared\n'
               '\tvar dir := "/storage/emulated/0/Android/data/' + os.environ["PKG"] + '/files/mods"\n'
               '\tDirAccess.make_dir_recursive_absolute(dir)\n'
               '\tif DirAccess.dir_exists_absolute(dir):\n'
@@ -259,56 +279,119 @@ jobs:
             cat > addons/external_folders32/ExternalFolders32.gd <<'EFEOF'
           extends Node
           ## 32-bit Android build only (autoload).
-          ## Android does not let the user open the game's private folder (it needs root),
-          ## so anything placed in Android/data/<package>/files/<folder> is copied into the
-          ## game's own folder at startup. Only items that are not already there are copied.
+          ## Android does not let the user open the game's private folder (it needs root).
+          ## Anything placed in one of these folders is copied into the game's own folder
+          ## at startup (only items that are not already there):
+          ##  - Android 11+: SMB1R/ in the phone storage (needs the "All files access" permission)
+          ##  - Android 10 or older: Android/data/<package>/files/ (no permission needed)
 
           const FOLDERS := ["resource_packs", "custom_characters", "custom_levels"]
-          const EXTERNAL_BASE := "/storage/emulated/0/Android/data/@@PKG@@/files"
+          const DATA_BASE := "/storage/emulated/0/Android/data/@@PKG@@/files"
+          const SHARED_BASE := "/storage/emulated/0/SMB1R"
+          const ASKED_FLAG := "user://shared_storage_asked.flag"
 
           var last_copied := 0
           var last_skipped := 0
           var last_errors := 0
           var external_counts := {}
+          var api_level := 0
+          var shared_ok := false
+          var asked_permission := false
 
 
           func _enter_tree() -> void:
               if OS.get_name() != "Android" or OS.has_feature("editor"):
                   return
+              api_level = _api_level()
+              shared_ok = _prepare_shared()
+              if shared_ok:
+                  for folder: String in FOLDERS:
+                      _import_folder(SHARED_BASE, folder)
               for folder: String in FOLDERS:
-                  var ext: String = EXTERNAL_BASE.path_join(folder)
-                  DirAccess.make_dir_recursive_absolute(ext)
-                  if not DirAccess.dir_exists_absolute(ext):
+                  _import_folder(DATA_BASE, folder)
+              print("ExternalFolders32: api %d, shared folder %s, copied %d, already present %d, errors %d" % [api_level, str(shared_ok), last_copied, last_skipped, last_errors])
+
+
+          # When the user comes back from the "All files access" settings page.
+          func _notification(what: int) -> void:
+              if what == NOTIFICATION_APPLICATION_RESUMED and api_level >= 30 and not shared_ok:
+                  if _shared_writable():
+                      shared_ok = true
+                      for folder: String in FOLDERS:
+                          _import_folder(SHARED_BASE, folder)
+
+
+          func _api_level() -> int:
+              var digits := ""
+              for ch in OS.get_version():
+                  if ch >= "0" and ch <= "9":
+                      digits += ch
+                  else:
+                      break
+              return int(digits) if digits != "" else 0
+
+
+          func _shared_writable() -> bool:
+              for sub: String in ["mods"] + FOLDERS:
+                  DirAccess.make_dir_recursive_absolute(SHARED_BASE.path_join(sub))
+              var test_path: String = SHARED_BASE.path_join("mods").path_join(".write_test")
+              var f := FileAccess.open(test_path, FileAccess.WRITE)
+              if f == null:
+                  return false
+              f.close()
+              DirAccess.remove_absolute(test_path)
+              return true
+
+
+          func _prepare_shared() -> bool:
+              if api_level < 30:
+                  return false
+              if _shared_writable():
+                  return true
+              # Ask for "All files access" once per install; the user can also grant it in the app settings.
+              if not FileAccess.file_exists(ASKED_FLAG):
+                  var flag := FileAccess.open(ASKED_FLAG, FileAccess.WRITE)
+                  if flag != null:
+                      flag.store_string("1")
+                      flag.close()
+                  asked_permission = true
+                  get_tree().create_timer(2.0).timeout.connect(func() -> void: OS.request_permissions())
+              return false
+
+
+          func _import_folder(base: String, folder: String) -> void:
+              var ext: String = base.path_join(folder)
+              DirAccess.make_dir_recursive_absolute(ext)
+              if not DirAccess.dir_exists_absolute(ext):
+                  return
+              var dst: String = "user://" + folder
+              DirAccess.make_dir_recursive_absolute(dst)
+              var count := 0
+              for dir_name in DirAccess.get_directories_at(ext):
+                  count += 1
+                  if dir_name.ends_with(".importing"):
                       continue
-                  var dst: String = "user://" + folder
-                  DirAccess.make_dir_recursive_absolute(dst)
-                  var count := 0
-                  for dir_name in DirAccess.get_directories_at(ext):
-                      count += 1
-                      if dir_name.ends_with(".importing"):
-                          continue
-                      var target: String = dst.path_join(dir_name)
-                      if DirAccess.dir_exists_absolute(target):
-                          last_skipped += 1
-                          continue
-                      var temp: String = target + ".importing"
+                  var target: String = dst.path_join(dir_name)
+                  if DirAccess.dir_exists_absolute(target):
+                      last_skipped += 1
+                      continue
+                  var temp: String = target + ".importing"
+                  _remove_dir(temp)
+                  if _copy_dir(ext.path_join(dir_name), temp) and DirAccess.rename_absolute(temp, target) == OK:
+                      last_copied += 1
+                  else:
+                      last_errors += 1
                       _remove_dir(temp)
-                      if _copy_dir(ext.path_join(dir_name), temp) and DirAccess.rename_absolute(temp, target) == OK:
-                          last_copied += 1
-                      else:
-                          last_errors += 1
-                          _remove_dir(temp)
-                  for file_name in DirAccess.get_files_at(ext):
-                      count += 1
-                      var file_target: String = dst.path_join(file_name)
-                      if FileAccess.file_exists(file_target):
-                          last_skipped += 1
-                      elif DirAccess.copy_absolute(ext.path_join(file_name), file_target) == OK:
-                          last_copied += 1
-                      else:
-                          last_errors += 1
-                  external_counts[folder] = count
-              print("ExternalFolders32: copied %d, already present %d, errors %d" % [last_copied, last_skipped, last_errors])
+              for file_name in DirAccess.get_files_at(ext):
+                  count += 1
+                  var file_target: String = dst.path_join(file_name)
+                  if FileAccess.file_exists(file_target):
+                      last_skipped += 1
+                  elif DirAccess.copy_absolute(ext.path_join(file_name), file_target) == OK:
+                      last_copied += 1
+                  else:
+                      last_errors += 1
+              external_counts[folder + (" (shared)" if base == SHARED_BASE else "")] = count
 
 
           func _copy_dir(src: String, dst: String) -> bool:
@@ -340,16 +423,16 @@ jobs:
             grep -q '^ExternalFolders32=' project.godot
             # El aviso del juego decia que hacia falta root: se corrige el texto
             PKG="$PKG" python3 - <<'PYEOF2'
-          import csv, io
+          import csv, io, os
           p = "Resources/Locale/locale.csv"
           raw = open(p, encoding="utf-8", newline="").read()
           rows = list(csv.reader(io.StringIO(raw, newline="")))
           w = io.StringIO(newline="")
           csv.writer(w, lineterminator="\n").writerows(rows)
           assert w.getvalue() == raw, "locale.csv cambio de formato"
-          pkg = __import__("os").environ["PKG"]
-          en = "COPY THE PACK FOLDERS WITH A FILE MANAGER TO ANDROID/DATA/%s/FILES/RESOURCE_PACKS, THEN RESTART THE GAME." % pkg.upper()
-          es = "COPIA LAS CARPETAS DE LOS PAQUETES CON UN ADMINISTRADOR DE ARCHIVOS A ANDROID/DATA/%s/FILES/RESOURCE_PACKS Y REINICIA EL JUEGO." % pkg.upper()
+          pkg = os.environ["PKG"].upper()
+          en = "PUT THE PACK FOLDERS IN SMB1R/RESOURCE_PACKS (ANDROID 11+) OR ANDROID/DATA/%s/FILES/RESOURCE_PACKS, THEN RESTART THE GAME." % pkg
+          es = "PON LAS CARPETAS EN SMB1R/RESOURCE_PACKS (ANDROID 11+) O EN ANDROID/DATA/%s/FILES/RESOURCE_PACKS Y REINICIA EL JUEGO." % pkg
           head = rows[0]
           done = False
           for r in rows:
@@ -363,7 +446,7 @@ jobs:
           csv.writer(out, lineterminator="\n").writerows(rows)
           open(p, "w", encoding="utf-8", newline="").write(out.getvalue())
           PYEOF2
-            grep -q "ANDROID/DATA/${PKG^^}/FILES/RESOURCE_PACKS" Resources/Locale/locale.csv
+            grep -q "SMB1R/RESOURCE_PACKS (ANDROID 11+)" Resources/Locale/locale.csv
           fi
 
           # 6) Version: el codigo sube con cada compilacion (asi se puede actualizar encima)
@@ -1083,6 +1166,7 @@ jobs:
               var ef := get_node_or_null("/root/ExternalFolders32")
               if ef != null:
                   out.append("Folder import (resource packs, characters, levels): copied %s, already present %s, errors %s | items found per folder: %s" % [str(ef.get("last_copied")), str(ef.get("last_skipped")), str(ef.get("last_errors")), str(ef.get("external_counts"))])
+                  out.append("Shared folder (SMB1R, Android 11+): API level %s | writable: %s | permission asked: %s" % [str(ef.get("api_level")), str(ef.get("shared_ok")), str(ef.get("asked_permission"))])
               else:
                   out.append("Folder import: not active")
               var path_script = load("res://addons/mod_loader/internal/path.gd")
@@ -1444,11 +1528,18 @@ jobs:
           cat > notes.md <<'NOTES'
           **Unofficial 32-bit (armeabi-v7a) build** of the Android port of *Super Mario Bros. Remastered*, for older Android devices that cannot run the 64-bit builds. It is not made, endorsed or supported by the original authors or by Nintendo. If your device is 64-bit, use the original 64-bit builds instead.
 
+          @@NEW_START@@
+          ## What's new in this release
+          @@NEW_FOLDERS@@
+          @@NEW_BLOCKS@@
+          @@NEW_END@@
+
           ## Before you install
           - You must provide your own Super Mario Bros. ROM file; the game asks you to select it. The ROM is not included.
           - Requires Android API level @@MIN_SDK@@ or newer, 32-bit ARM (armeabi-v7a).
           - Enable "install unknown apps" for your browser or file manager to install the APK.
           - Builds are signed with one fixed key, so future releases update over this one. Test builds from earlier (different signature) must be uninstalled first.
+          - If Android says the app was not installed: uninstall any earlier version of this game first (a different signing key causes a conflict), make sure the download is complete by comparing its SHA-256 (see the end of these notes), and check that you have enough free storage.
 
           ## Differences from the 64-bit build
           - Only the armeabi-v7a library is included (no arm64).
@@ -1459,6 +1550,19 @@ jobs:
           - Animated GIF icons for resource packs are disabled (the GIF extension has no 32-bit version).
           - The shader pre-bake step is turned off for this build.
           - Includes an on-device crash reporter: if the app closes unexpectedly, the next launch shows a report you can copy and attach to a bug report. Holding 3 fingers on the screen for 2 seconds shows the current log.
+
+          @@FOLDERS_START@@
+          ## Mods, resource packs, characters and levels (no root needed)
+          Android does not let you open the game's private folder, so the game copies what you put in these folders into its own folder every time it starts:
+          - **Android 11 or newer:** the folder `SMB1R` in your phone's internal storage. The first time you open the game it asks for "All files access"; it is used only for this folder. If you decline, you can allow it later in the app's permission settings.
+          - **Android 10 or older:** `Android/data/@@PACKAGE@@/files/`. No permission is needed.
+
+          Inside either folder you will find `resource_packs`, `custom_characters`, `custom_levels` and `mods` (the `mods` folder is read directly by the mod loader and needs `.zip` mods with a `manifest.json`).
+          - Resource packs must be unzipped: a folder that contains `pack_info.json`.
+          - Only items that are not already in the game are copied. To update a pack, give its folder a new name.
+          - Restart the game after adding files.
+          - The Android 11+ folder is new and has not been tested on a real Android 11 or newer device by the maintainer yet. If it does not work for you, please open an issue and include the game's report.
+          @@FOLDERS_END@@
 
           @@PERF_START@@
           ## Performance
@@ -1510,6 +1614,25 @@ jobs:
             sed -i '/@@PERF_START@@/d; /@@PERF_END@@/d' notes.md
           else
             sed -i '/@@PERF_START@@/,/@@PERF_END@@/d' notes.md
+          fi
+          if [ "$MODS_ON" = "true" ]; then
+            PACKAGE=$(sed -n 's|^package/unique_name="\(.*\)"$|\1|p' export_presets.cfg | head -1)
+            sed -i '/@@FOLDERS_START@@/d; /@@FOLDERS_END@@/d' notes.md
+            sed -i "s|@@PACKAGE@@|${PACKAGE}|g" notes.md
+            sed -i 's|@@NEW_FOLDERS@@|- You can install resource packs, custom characters, custom levels and mods without root.|' notes.md
+          else
+            sed -i '/@@FOLDERS_START@@/,/@@FOLDERS_END@@/d' notes.md
+            sed -i '/@@NEW_FOLDERS@@/d' notes.md
+          fi
+          if [ "$BLOCKS_ON" = "true" ]; then
+            sed -i 's|@@NEW_BLOCKS@@|- Levels with many brick blocks run faster.|' notes.md
+          else
+            sed -i '/@@NEW_BLOCKS@@/d' notes.md
+          fi
+          if [ "$MODS_ON" = "true" ] || [ "$BLOCKS_ON" = "true" ]; then
+            sed -i '/@@NEW_START@@/d; /@@NEW_END@@/d' notes.md
+          else
+            sed -i '/@@NEW_START@@/,/@@NEW_END@@/d' notes.md
           fi
           sed -i "s|@@MIN_SDK@@|${MIN_SDK}|; s|@@RENDERER@@|${RENDERER}|; s|@@TAG@@|${TAG}|; s|@@REPO_URL@@|${REPO_URL}|; s|@@SUM@@|${SUM}|; s|@@CERT@@|${CERT_SHA256}|" notes.md
           if grep -q '@@' notes.md; then echo "ERROR: faltan datos en las notas"; exit 1; fi

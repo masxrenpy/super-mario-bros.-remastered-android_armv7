@@ -40,7 +40,7 @@ Inside either folder you will find `resource_packs`, `custom_characters`, `custo
 - Resource packs must be unzipped: a folder that contains `pack_info.json`.
 - Only items that are not already in the game are copied. To update a pack, give its folder a new name.
 - Restart the game after adding files.
-- The Android 11+ folder is new and has not been tested on a real Android 11 or newer device by the maintainer yet. If it does not work for you, please open an issue and include the game's report.
+- The Android 11+ folder is new and has not yet been tested on an actual device running Android 11 or higher. If it doesn't work for you, please open an issue and include the game report.
 
 ## Performance
 Measured with the built-in FPS meter on one device (Redmi 9A: Helio G25, PowerVR GE8320, Android 10, 32-bit), following roughly the same route each time. Results vary with the device and with how you play.
@@ -72,7 +72,7 @@ Signing certificate SHA-256: `<certificate sha-256>`
 
 ---
 
-## Español (traduccion de referencia, no se publica sola)
+## Español
 
 **Version NO oficial de 32 bits (armeabi-v7a)** del port de Android de *Super Mario Bros. Remastered*, para dispositivos Android antiguos que no pueden usar las versiones de 64 bits. No esta hecha, respaldada ni soportada por los autores originales ni por Nintendo. Si tu dispositivo es de 64 bits, usa las versiones originales de 64 bits.
 
